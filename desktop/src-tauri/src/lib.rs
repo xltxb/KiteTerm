@@ -112,6 +112,7 @@ pub fn run() {
             commands::agent_exec,
             commands::agent_cancel,
             commands::agent_reset,
+            commands::agent_check_shell,
             commands::sftp_list,
             commands::local_list,
             commands::local_home,

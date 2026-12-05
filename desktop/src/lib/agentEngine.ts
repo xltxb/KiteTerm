@@ -76,6 +76,8 @@ export interface EngineDeps {
   agentCancel(sessionId: string, stepId: string): Promise<void>;
   /** 通知后端:用户确认终端已回到命令提示符,清掉等待与残留 */
   agentReset(sessionId: string): Promise<void>;
+  /** 确认远端 shell 能跑包装后的命令,不能就 reject(#32) */
+  checkShell(sessionId: string): Promise<void>;
   /** 是否配置了可用的 AI 模型 */
   hasProvider(): boolean;
   /** 管理员是否允许 AI 分步执行。任务进行中也可能被关掉,循环每轮都要看 */
@@ -351,7 +353,14 @@ export function createAgentEngine(deps: EngineDeps) {
         status: hasProvider ? "running" : "ended",
         endReason: hasProvider ? undefined : "尚未配置可用的 AI 模型 —— 在右栏「AI 助手」里添加。",
       });
-      if (hasProvider) await safeRun(sessionId, runId);
+      if (!hasProvider) return;
+      // 远端是 fish、csh 这类 shell 时,命令包装与哨兵都不成立,跑起来只会一步步超时 (#32)
+      try {
+        await deps.checkShell(sessionId);
+      } catch (e) {
+        return finish(sessionId, runId, stripCode(e));
+      }
+      await safeRun(sessionId, runId);
     },
 
     async approve(sessionId: string, stepId: string) {

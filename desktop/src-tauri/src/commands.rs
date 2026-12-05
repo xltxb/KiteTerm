@@ -282,6 +282,12 @@ pub async fn agent_exec(
         .await
 }
 
+/// 起任务前确认远端登录 shell 是 POSIX 系,不是就报 AGENT_SHELL_UNSUPPORTED
+#[tauri::command]
+pub async fn agent_check_shell(state: State<'_, AppState>, session_id: String) -> Result<()> {
+    crate::agent::check_shell(&state.sessions, &session_id).await
+}
+
 /// 任务面板点了停止:后端作废 step_id 指明的那一步,转入残留状态
 #[tauri::command]
 pub fn agent_cancel(state: State<AppState>, session_id: String, step_id: String) -> Result<()> {

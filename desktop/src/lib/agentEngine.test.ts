@@ -15,7 +15,7 @@ function deferred<T>(): Deferred<T> {
 }
 const tick = async () => { for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0)); };
 
-function env(opts: { holdReset?: boolean } = {}) {
+function env(opts: { holdReset?: boolean; shellError?: string } = {}) {
   const tasks: Record<string, AgentTask> = {};
   const asks: { content: string; d: Deferred<string> }[] = [];
   const execs: { sessionId: string; stepId: string; command: string; approved: boolean; d: Deferred<AgentStepResult> }[] = [];
@@ -45,6 +45,7 @@ function env(opts: { holdReset?: boolean } = {}) {
       if (!opts.holdReset) return Promise.resolve();
       return new Promise<void>((res) => heldResets.push(res));
     },
+    checkShell: () => (opts.shellError ? Promise.reject(new Error(opts.shellError)) : Promise.resolve()),
     hasProvider: () => true,
     enabled: () => state.enabled,
     newId: () => `id${++id}`,
@@ -75,6 +76,17 @@ const needsApproval: AgentStepResult =
   e.asks[1].d.resolve(JSON.stringify({ analysis: "够用", done: true, summary: "磁盘还剩一半" }));
   await tick();
   check(e.tasks.s.status === "ended" && e.tasks.s.summary === "磁盘还剩一半", "AI 回 done 后任务结束");
+}
+
+// ---- 远端 shell 不支持时不开始 (#32) ----
+{
+  const e = env({ shellError: "AGENT_SHELL_UNSUPPORTED: 远端登录 shell 是 fish,AI 分步执行只支持 bash、zsh 等 POSIX 系 shell。" });
+  void e.engine.start("s", "看看磁盘");
+  await tick();
+  check(e.asks.length === 0, "shell 不支持时不该去问 AI");
+  check(e.tasks.s.status === "ended", "shell 不支持时任务直接结束");
+  check((e.tasks.s.endReason ?? "").includes("fish"), "结束原因要说明是哪个 shell");
+  check(!(e.tasks.s.endReason ?? "").includes("AGENT_SHELL_UNSUPPORTED"), "错误码不给用户看");
 }
 
 // ---- 需批准:停下等用户,批准后以 approved=true 执行并继续 ----

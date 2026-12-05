@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, CornerDownLeft, Loader2, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui";
+import { commandTarget } from "@/lib/commandTarget";
 import { isRisky } from "@/lib/riskyCommand";
 import { useAiStore } from "@/stores/ai";
 import { getTerminalContext, useSessionStore } from "@/stores/session";
@@ -20,7 +21,10 @@ export function AiCommandBar({
   const [command, setCommand] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const { toCommand, busy, activeProvider } = useAiStore();
-  const activeId = useSessionStore((s) => s.activeId);
+  // 打开时绑定会话:命令按它的输出生成,也只写进它。用户中途切标签页不能改变目标 (#31)
+  const [boundId] = useState(() => replaceLineInSession ?? useSessionStore.getState().activeId);
+  const liveIds = useSessionStore((s) => s.sessions.map((x) => x.id).join("\n"));
+  const target = commandTarget(boundId, liveIds ? liveIds.split("\n") : []);
   const runCommand = useSessionStore((s) => s.runCommand);
   const clearInputLine = useSessionStore((s) => s.clearInputLine);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -35,7 +39,7 @@ export function AiCommandBar({
     setError(null);
     setCommand(null);
     try {
-      const cmd = await toCommand(q, activeId ? getTerminalContext(activeId, 40) : "");
+      const cmd = await toCommand(q, target ? getTerminalContext(target, 40) : "");
       if (!cmd.trim()) {
         setError("模型没有给出可用的命令,换个说法试试。");
         return;
@@ -60,11 +64,11 @@ export function AiCommandBar({
   const risky = command ? isRisky(command) : false;
 
   const insert = async (execute: boolean) => {
-    if (!command || !activeId) return;
+    if (!command || !target) return;
     // 来自终端白话:先把那行白话清掉,再写入真正的命令
-    if (replaceLineInSession) await clearInputLine(replaceLineInSession);
+    if (replaceLineInSession) await clearInputLine(target);
     // execute=false 时只填入不回车,交由用户自己确认后执行
-    await runCommand(execute ? command : `${command}{{cursor}}`);
+    await runCommand(execute ? command : `${command}{{cursor}}`, target);
     onClose();
   };
 
@@ -120,15 +124,15 @@ export function AiCommandBar({
               )}
               <div className="row gap-8">
                 <span className="fs-xs t-faint grow">
-                  {activeId ? "写入当前会话" : "没有活跃会话,请先连接主机"}
+                  {target ? "写入打开命令栏时的会话" : boundId ? "该会话已关闭,无法写入" : "没有活跃会话,请先连接主机"}
                 </span>
                 <Button variant="ghost" onClick={() => { void navigator.clipboard.writeText(command); onClose(); }}>
                   复制
                 </Button>
-                <Button variant="secondary" disabled={!activeId} onClick={() => insert(false)}>
+                <Button variant="secondary" disabled={!target} onClick={() => insert(false)}>
                   填入终端
                 </Button>
-                <Button variant="primary" disabled={!activeId} onClick={() => insert(true)}>
+                <Button variant="primary" disabled={!target} onClick={() => insert(true)}>
                   <CornerDownLeft size={13} />直接运行
                 </Button>
               </div>

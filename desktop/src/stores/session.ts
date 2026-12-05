@@ -98,7 +98,8 @@ interface SessionState {
   toggleMirror: () => void;
   close: (id: string) => Promise<void>;
   setActive: (id: string) => void;
-  runCommand: (command: string) => Promise<void>;
+  /** 往会话里写命令。传了 `sessionId` 就写进那个会话并切过去,否则写进当前活跃会话 */
+  runCommand: (command: string, sessionId?: string) => Promise<void>;
   toggleRecording: (id: string) => Promise<void>;
   wire: () => void;
 }
@@ -267,9 +268,11 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   setActive: (id) => set({ activeId: id }),
 
-  runCommand: async (command) => {
-    const { activeId } = get();
+  runCommand: async (command, sessionId) => {
+    const activeId = sessionId ?? get().activeId;
     if (!activeId) return;
+    // 指定的会话不在前台时切过去,让用户看得见命令写进了哪里
+    if (activeId !== get().activeId) set({ activeId });
     set({ errorHint: null });
     terminals.get(activeId)?.focus();
     // {{cursor}} 占位符:写入占位符前后的内容,把光标移回占位处停留待编辑,不自动执行
