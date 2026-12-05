@@ -306,14 +306,21 @@ fn clean_command(raw: &str) -> String {
         }
         None => s.to_string(),
     };
-    body.lines()
+    let cmd = body
+        .lines()
         .map(str::trim)
         .find(|l| !l.is_empty() && !l.starts_with("# "))
         .unwrap_or("")
         .trim_start_matches("$ ")
         .trim_matches('`')
-        .trim()
-        .to_string()
+        .trim();
+    // `lines()` 只按 \n 分行,单独的 \r、Ctrl-C、ESC 序列和不可见字符会留下来。
+    // 「填入终端」只写不回车,命令里夹着这些字符时写进去那一刻就会执行或改写输入行,
+    // 显示出来的也不是真正写入的内容 —— 整条作废,前端会提示换个说法 (#30)
+    if cmd.chars().any(crate::cmdguard::is_deceptive) {
+        return String::new();
+    }
+    cmd.to_string()
 }
 
 fn http() -> reqwest::Client {
@@ -502,4 +509,34 @@ async fn ask_ollama(p: &AiProvider, messages: &[ChatMessage], mode: AskMode) -> 
         )));
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_command;
+
+    #[test]
+    fn keeps_plain_commands() {
+        assert_eq!(clean_command("ls -la"), "ls -la");
+        assert_eq!(clean_command("```bash\nss -tlnp\n```"), "ss -tlnp");
+        assert_eq!(clean_command("$ df -h\n"), "df -h");
+        assert_eq!(clean_command("grep -n err\tapp.log"), "grep -n err\tapp.log");
+    }
+
+    /// 「填入终端」只写入不回车。命令里夹着单独的 \r、Ctrl-C 或 ESC 序列时,写进终端
+    /// 那一刻就会执行或改写输入行 —— 这样的命令不能交出去 (#30)
+    #[test]
+    fn rejects_commands_with_control_or_invisible_chars() {
+        for raw in [
+            "ls\rrm -rf /tmp/x",
+            "```\nls\rrm -rf /tmp/x\n```",
+            "ls\u{3}rm -rf /tmp/x",
+            "ls \u{1b}[2K\u{1b}[0Grm -rf /tmp/x",
+            "ls\u{2028}rm -rf /tmp/x",
+            "ls \u{202e}x",
+            "ls\u{200b}",
+        ] {
+            assert_eq!(clean_command(raw), "", "应拒绝: {raw:?}");
+        }
+    }
 }

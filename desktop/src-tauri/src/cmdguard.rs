@@ -161,7 +161,7 @@ const SECRET_PREFIXES: &[&str] = &["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
 const SECRET_SUFFIXES: &[&str] = &[".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", "_history"];
 const SECRET_WORDS: &[&str] = &["secret", "password", "credential"];
 
-fn is_deceptive(c: char) -> bool {
+pub(crate) fn is_deceptive(c: char) -> bool {
     matches!(c,
         '\u{202A}'..='\u{202E}'    // bidi 嵌入/覆盖
         | '\u{2066}'..='\u{2069}'  // bidi 隔离
