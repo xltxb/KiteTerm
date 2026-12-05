@@ -40,8 +40,8 @@ export function createTauriIpc(): KiteIpc {
     deleteSnippet: (id) => invoke("delete_snippet", { id }),
 
     listForwards: () => invoke("list_forwards"),
-    createForward: (rule) => invoke("create_forward", { rule }),
-    toggleForward: (id, enabled) => invoke("toggle_forward", { id, enabled }),
+    createForward: (rule, password) => invoke("create_forward", { rule, password: password ?? null }),
+    toggleForward: (id, enabled, password) => invoke("toggle_forward", { id, enabled, password: password ?? null }),
     deleteForward: (id) => invoke("delete_forward", { id }),
     onForwardStats: (cb) => sub<ForwardRule[]>("forward://stats", cb),
 

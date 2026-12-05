@@ -17,6 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 use crate::db::Db;
 use crate::error::{AppError, Result};
@@ -55,9 +56,76 @@ impl ForwardManager {
 }
 
 pub(crate) type SshHandle = Arc<russh::client::Handle<ClientHandler>>;
-type ConnectFuture = Pin<Box<dyn Future<Output = Result<SshHandle>> + Send>>;
-/// 建立(或取得)一条到转发所经主机的 SSH 连接
-pub(crate) type Connector = Arc<dyn Fn() -> ConnectFuture + Send + Sync>;
+type ConnectFutureOf<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
+/// 建立(或取得)一条 SSH 连接的回调。每次重连都会再调一次
+pub(crate) type ConnectorOf<T> = Arc<dyn Fn() -> ConnectFutureOf<T> + Send + Sync>;
+/// L / D 用:到转发所经主机的连接
+pub(crate) type Connector = ConnectorOf<SshHandle>;
+/// R 用:专用连接,连同它的 R 登记表
+pub(crate) type RConnector = ConnectorOf<(SshHandle, crate::ssh::RForwardMap)>;
+
+/// 单次建连的上限。主机接受了 TCP 却卡在 SSH 握手时,不加上限会一直等下去:
+/// L / D 的连接来源持锁建连,会堵住这条规则后续所有转发连接;R 的保活任务也走不到下一次重试
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// 给建连回调套上超时
+pub(crate) fn with_timeout<T: Send + 'static>(connect: ConnectorOf<T>, limit: std::time::Duration) -> ConnectorOf<T> {
+    Arc::new(move || {
+        let attempt = connect();
+        Box::pin(async move {
+            tokio::time::timeout(limit, attempt)
+                .await
+                .map_err(|_| AppError(format!("连接主机超时({} 秒)", limit.as_secs_f32())))?
+        })
+    })
+}
+
+/// L / D 规则的建连回调:优先复用该主机的活跃会话,否则新建连接。
+///
+/// `password` 是用户启用规则时输入的密码(主机未配置密钥时才有),**只在这条规则运行期间
+/// 保存在内存里**,供断线后重连使用:回调随转发任务一起释放,`Zeroizing` 在释放时清零。
+/// 不落库 —— 应用重启后这类规则仍需重新输入密码。
+pub(crate) fn host_connector(
+    db: Arc<Db>,
+    vault: Arc<Vault>,
+    sessions: Arc<SessionManager>,
+    host_id: String,
+    password: Option<Zeroizing<String>>,
+) -> Connector {
+    let password = Arc::new(password);
+    with_timeout(
+        Arc::new(move || {
+            let (db, vault, sessions, host_id, password) =
+                (db.clone(), vault.clone(), sessions.clone(), host_id.clone(), password.clone());
+            Box::pin(async move {
+                let pw = password.as_ref().as_ref().map(|p| p.as_str());
+                handle_for_host(&db, &vault, &sessions, &host_id, pw).await
+            })
+        }),
+        CONNECT_TIMEOUT,
+    )
+}
+
+/// R 规则的建连回调:每次新建一条专用连接。`password` 的保存方式同 `host_connector`
+pub(crate) fn remote_host_connector(
+    db: Arc<Db>,
+    vault: Arc<Vault>,
+    host_id: String,
+    password: Option<Zeroizing<String>>,
+) -> RConnector {
+    let password = Arc::new(password);
+    with_timeout(
+        Arc::new(move || {
+            let (db, vault, host_id, password) = (db.clone(), vault.clone(), host_id.clone(), password.clone());
+            Box::pin(async move {
+                let pw = password.as_ref().as_ref().map(|p| p.as_str());
+                let (handle, _, _, r_targets) = ssh::connect_host_full(db, &vault, &host_id, pw).await?;
+                Ok((handle, r_targets))
+            })
+        }),
+        CONNECT_TIMEOUT,
+    )
+}
 
 /// L / D 转发的 SSH 连接来源:缓存一条连接,发现它断了就重新建立。
 ///
@@ -95,6 +163,7 @@ async fn handle_for_host(
     vault: &Vault,
     sessions: &SessionManager,
     host_id: &str,
+    password: Option<&str>,
 ) -> Result<Arc<russh::client::Handle<ClientHandler>>> {
     let existing = {
         let s = sessions.sessions.lock().unwrap();
@@ -105,7 +174,7 @@ async fn handle_for_host(
     if let Some(h) = existing {
         return Ok(h);
     }
-    let (h, _, _) = ssh::connect_host(db.clone(), vault, host_id, None).await?;
+    let (h, _, _) = ssh::connect_host(db.clone(), vault, host_id, password).await?;
     Ok(h)
 }
 
@@ -127,6 +196,7 @@ pub fn spawn_restore_enabled<R: Runtime>(
                 sessions.clone(),
                 forwards.clone(),
                 rule.clone(),
+                None, // 启动恢复时没有密码:只配了密码的主机会恢复失败并被置为停用
             )
             .await
             {
@@ -172,18 +242,18 @@ pub async fn start_forward<R: Runtime>(
     sessions: Arc<SessionManager>,
     forwards: Arc<ForwardManager>,
     rule: ForwardRule,
+    password: Option<Zeroizing<String>>,
 ) -> Result<()> {
     if rule.kind == "R" {
-        return start_remote_forward(app, db, vault, forwards, rule).await;
+        return start_remote_forward(app, db, vault, forwards, rule, password).await;
     }
-    let source = {
-        let (db, vault, sessions) = (db.clone(), vault.clone(), sessions.clone());
-        let host_id = rule.via_host_id.clone();
-        Arc::new(HandleSource::new(Arc::new(move || {
-            let (db, vault, sessions, host_id) = (db.clone(), vault.clone(), sessions.clone(), host_id.clone());
-            Box::pin(async move { handle_for_host(&db, &vault, &sessions, &host_id).await })
-        })))
-    };
+    let source = Arc::new(HandleSource::new(host_connector(
+        db.clone(),
+        vault.clone(),
+        sessions.clone(),
+        rule.via_host_id.clone(),
+        password,
+    )));
     // 启用时先连一次:主机连不上就当场报错,而不是等第一条转发连接进来才发现
     source.get().await?;
     let listener = TcpListener::bind(("127.0.0.1", rule.local_port))
@@ -266,18 +336,9 @@ async fn start_remote_forward<R: Runtime>(
     vault: Arc<Vault>,
     forwards: Arc<ForwardManager>,
     rule: ForwardRule,
+    password: Option<Zeroizing<String>>,
 ) -> Result<()> {
-    let connector: RConnector = {
-        let host_id = rule.via_host_id.clone();
-        let (db, vault) = (db.clone(), vault.clone());
-        Arc::new(move || {
-            let (db, vault, host_id) = (db.clone(), vault.clone(), host_id.clone());
-            Box::pin(async move {
-                let (handle, _, _, r_targets) = ssh::connect_host_full(db, &vault, &host_id, None).await?;
-                Ok((handle, r_targets))
-            })
-        })
-    };
+    let connector = remote_host_connector(db.clone(), vault.clone(), rule.via_host_id.clone(), password);
     let up = Arc::new(AtomicU64::new(0));
     let down = Arc::new(AtomicU64::new(0));
     let cancel = CancellationToken::new();
@@ -298,10 +359,6 @@ async fn start_remote_forward<R: Runtime>(
     spawn_traffic_flush(app, db, rule.id.clone(), up, down);
     Ok(())
 }
-
-type RConnectFuture = Pin<Box<dyn Future<Output = Result<(SshHandle, crate::ssh::RForwardMap)>> + Send>>;
-/// 建立一条 R 转发专用的 SSH 连接,连同它的 R 登记表
-pub(crate) type RConnector = Arc<dyn Fn() -> RConnectFuture + Send + Sync>;
 
 /// 保活任务检查连接是否断开的间隔
 const R_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);

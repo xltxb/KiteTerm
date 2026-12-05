@@ -20,9 +20,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    direct_conn, open_remote_forward, serve_local_forward, socks5_conn, spawn_remote_forward, HandleSource,
-    RConnector, SshHandle,
+    direct_conn, host_connector, open_remote_forward, remote_host_connector, serve_local_forward, socks5_conn,
+    spawn_remote_forward, with_timeout, Connector, HandleSource, RConnector, SshHandle,
 };
+use zeroize::Zeroizing;
 use crate::db::Db;
 use crate::test_support::{spawn_echo_server, spawn_ssh_server};
 use crate::models::Host;
@@ -462,4 +463,113 @@ async fn remote_forward_survives_ssh_reconnect() {
     assert!(refused, "停用后服务器上的监听应关闭");
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(made.lock().unwrap().len(), 2, "停用后不应再重连");
+}
+
+// ---- 密码认证主机的重连,与建连超时 ----
+
+/// 建一个只配了密码、没有密钥的测试主机(测试 SSH 服务端接受任意密码)
+fn password_host(name: &str, ssh_port: u16) -> (Arc<Db>, Arc<Vault>, String) {
+    std::env::set_var("KITE_NO_KEYCHAIN", "1");
+    let dir = std::env::temp_dir().join("kite-forward-e2e").join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = Arc::new(Db::open(dir.clone()).unwrap());
+    let vault = Arc::new(Vault::open(&dir).unwrap());
+    let host = Host {
+        id: "h-pw".into(),
+        name: "pw".into(),
+        addr: "127.0.0.1".into(),
+        port: ssh_port,
+        user: "tester".into(),
+        group_id: String::new(),
+        tags: vec![],
+        key_id: None,
+        last_connected_at: None,
+        latency_ms: None,
+    };
+    db.upsert_host_raw(&host).unwrap();
+    (db, vault, host.id)
+}
+
+/// 没有密码就连不上只配了密码的主机 —— 这正是断线后重连失败的原因
+#[tokio::test]
+async fn connector_without_password_cannot_reach_password_host() {
+    let ssh_port = spawn_ssh_server().await;
+    let (db, vault, id) = password_host("pw-none", ssh_port);
+    let connect = host_connector(db, vault, Arc::new(crate::ssh::SessionManager::default()), id, None);
+    let err = connect().await.err().expect("没有密码不应连上");
+    assert!(err.to_string().contains("PASSWORD_REQUIRED"), "{err}");
+}
+
+/// 启用规则时给过的密码在规则运行期间记住:断线后重连用得上
+#[tokio::test]
+async fn connector_keeps_password_for_reconnects() {
+    let ssh_port = spawn_ssh_server().await;
+    let (db, vault, id) = password_host("pw-l", ssh_port);
+    let connect = host_connector(
+        db,
+        vault,
+        Arc::new(crate::ssh::SessionManager::default()),
+        id,
+        Some(Zeroizing::new("pw".to_string())),
+    );
+    let first = connect().await.expect("带密码应能连上");
+    let _ = first.disconnect(russh::Disconnect::ByApplication, "", "").await;
+    wait_for(|| first.is_closed(), "第一条 SSH 连接已关闭").await;
+    let second = connect().await.expect("断线后应能用记住的密码重连");
+    assert!(!second.is_closed());
+}
+
+/// R 型的专用连接同样记住密码
+#[tokio::test]
+async fn remote_connector_keeps_password_for_reconnects() {
+    let ssh_port = spawn_ssh_server().await;
+    let (db, vault, id) = password_host("pw-r", ssh_port);
+    let connect = remote_host_connector(db, vault, id, Some(Zeroizing::new("pw".to_string())));
+    let (first, _) = connect().await.expect("带密码应能连上");
+    let _ = first.disconnect(russh::Disconnect::ByApplication, "", "").await;
+    wait_for(|| first.is_closed(), "第一条 SSH 连接已关闭").await;
+    let (second, _) = connect().await.expect("断线后应能用记住的密码重连");
+    assert!(!second.is_closed());
+}
+
+/// 主机接受了 TCP 却卡在 SSH 握手时,建连不能无限等下去
+#[tokio::test]
+async fn connect_attempts_time_out() {
+    let stall: Connector = Arc::new(|| Box::pin(std::future::pending()));
+    let connect = with_timeout(stall, Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    // 外层再套一个上限:超时逻辑坏了时测试应直接失败,而不是把整个测试套件挂死
+    let err = tokio::time::timeout(Duration::from_secs(5), connect())
+        .await
+        .expect("建连应自己超时返回,而不是一直挂着")
+        .err()
+        .expect("卡住的建连应超时报错");
+    assert!(started.elapsed() < Duration::from_secs(2), "应在超时附近返回");
+    assert!(err.to_string().contains("超时"), "{err}");
+}
+
+/// L/D 的连接来源持锁建连:一次卡住的建连超时后,下一条转发连接要能重新尝试,不能一直堵着
+#[tokio::test]
+async fn handle_source_retries_after_a_timed_out_attempt() {
+    let ssh_port = spawn_ssh_server().await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = calls.clone();
+    let flaky: Connector = Arc::new(move || {
+        let n = c.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if n == 0 {
+                std::future::pending::<()>().await; // 第一次卡死在握手
+            }
+            Ok(connect("pw-flaky", ssh_port).await)
+        })
+    });
+    // 上限不能太紧:第二次是真实建连(要开数据库与密钥库),负载高时 200ms 不够,会误判超时
+    let source = HandleSource::new(with_timeout(flaky, Duration::from_secs(2)));
+    let first = tokio::time::timeout(Duration::from_secs(5), source.get())
+        .await
+        .expect("建连应自己超时返回,而不是一直挂着");
+    assert!(first.is_err(), "第一次应超时");
+    assert!(source.get().await.is_ok(), "超时后下一次应重新建连并成功");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

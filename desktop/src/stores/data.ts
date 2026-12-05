@@ -23,8 +23,11 @@ interface DataState {
   saveSnippet: (s: Partial<Snippet> & { name: string; command: string }) => Promise<void>;
   bumpSnippet: (id: string) => Promise<void>;
   deleteSnippet: (id: string) => Promise<void>;
-  createForward: (rule: { type: ForwardType; localPort: number; target: string; viaHostId: string }) => Promise<void>;
-  toggleForward: (id: string, enabled: boolean) => Promise<void>;
+  createForward: (
+    rule: { type: ForwardType; localPort: number; target: string; viaHostId: string },
+    password?: string,
+  ) => Promise<void>;
+  toggleForward: (id: string, enabled: boolean, password?: string) => Promise<void>;
   deleteForward: (id: string) => Promise<void>;
   refreshRecordings: () => Promise<void>;
   setRecordingSync: (id: string, enabled: boolean) => Promise<void>;
@@ -108,14 +111,18 @@ export const useDataStore = create<DataState>((set, get) => ({
     await ipc.deleteSnippet(id);
     set({ snippets: get().snippets.filter((s) => s.id !== id) });
   },
-  createForward: async (rule) => {
-    await ipc.createForward(rule);
+  createForward: async (rule, password) => {
+    await ipc.createForward(rule, password);
     set({ forwards: await ipc.listForwards() });
   },
-  toggleForward: async (id, enabled) => {
+  toggleForward: async (id, enabled, password) => {
     set({ forwards: get().forwards.map((f) => (f.id === id ? { ...f, enabled } : f)) });
-    await ipc.toggleForward(id, enabled);
-    set({ forwards: await ipc.listForwards() });
+    try {
+      await ipc.toggleForward(id, enabled, password);
+    } finally {
+      // 失败时后端会把规则置回停用:无论成败都以后端状态为准,开关不能停在乐观更新的「启用」上
+      set({ forwards: await ipc.listForwards() });
+    }
   },
   deleteForward: async (id) => {
     await ipc.deleteForward(id);

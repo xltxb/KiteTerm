@@ -62,8 +62,9 @@ export interface KiteIpc {
     localPort: number;
     target: string;
     viaHostId: string;
-  }): Promise<ForwardRule>;
-  toggleForward(id: string, enabled: boolean): Promise<void>;
+  }, password?: string): Promise<ForwardRule>;
+  /** password 仅在经由主机未配置密钥时需要:只在规则运行期间保存在内存里,供断线重连 */
+  toggleForward(id: string, enabled: boolean, password?: string): Promise<void>;
   deleteForward(id: string): Promise<void>;
   onForwardStats(cb: (rules: ForwardRule[]) => void): Unsubscribe;
 
