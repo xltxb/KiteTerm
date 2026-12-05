@@ -12,14 +12,17 @@
 //! 里的单元测试覆盖。
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
-use super::{direct_conn, open_remote_forward, socks5_conn};
+use super::{
+    direct_conn, open_remote_forward, serve_local_forward, socks5_conn, spawn_remote_forward, HandleSource,
+    RConnector, SshHandle,
+};
 use crate::db::Db;
 use crate::test_support::{spawn_echo_server, spawn_ssh_server};
 use crate::models::Host;
@@ -281,4 +284,182 @@ async fn dropping_the_connection_stops_the_remote_listener() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(refused, "连接断开后,服务器上的监听应在 2 秒内关闭");
+}
+
+// ---- 断线重连(L / D) ----
+
+/// 每次被调用都新建一条到测试 SSH 服务端的连接,并记下来 —— 测试拿得到它们,
+/// 可以主动断开某一条来模拟掉线,也能数一数一共建了几条
+fn counting_source(name: &'static str, ssh_port: u16) -> (Arc<HandleSource>, Arc<Mutex<Vec<SshHandle>>>) {
+    let made: Arc<Mutex<Vec<SshHandle>>> = Arc::new(Mutex::new(Vec::new()));
+    let m = made.clone();
+    let source = HandleSource::new(Arc::new(move || {
+        let m = m.clone();
+        Box::pin(async move {
+            let h = connect(name, ssh_port).await;
+            m.lock().unwrap().push(h.clone());
+            Ok(h)
+        })
+    }));
+    (Arc::new(source), made)
+}
+
+/// 连上本机端口,写一段数据,期望原样回显
+async fn echo_roundtrip(port: u16, payload: &[u8]) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await.expect("应能连上转发端口");
+    s.write_all(payload).await.unwrap();
+    let mut buf = vec![0u8; payload.len()];
+    tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut buf))
+        .await
+        .expect("回显应在 5 秒内返回")
+        .expect("连接不应被断开");
+    assert_eq!(buf, payload);
+}
+
+/// L 型:SSH 连接断了之后,规则不用停用再启用,新来的连接自动走一条新建的 SSH 连接
+#[tokio::test]
+async fn local_forward_survives_ssh_reconnect() {
+    let echo_port = spawn_echo_server().await;
+    let ssh_port = spawn_ssh_server().await;
+    let (source, made) = counting_source("reconnect-l", ssh_port);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (up, down) = counters();
+    let cancel = CancellationToken::new();
+    tokio::spawn(serve_local_forward(
+        listener,
+        source,
+        "L".to_string(),
+        format!("127.0.0.1:{echo_port}"),
+        up,
+        down,
+        cancel.clone(),
+    ));
+
+    echo_roundtrip(port, b"one").await;
+    echo_roundtrip(port, b"two").await;
+    assert_eq!(made.lock().unwrap().len(), 1, "连接健在时复用,不重复建连");
+
+    // 模拟掉线:主动断开当前这条 SSH 连接
+    let first = made.lock().unwrap()[0].clone();
+    let _ = first.disconnect(russh::Disconnect::ByApplication, "", "").await;
+    wait_for(|| first.is_closed(), "第一条 SSH 连接已关闭").await;
+
+    echo_roundtrip(port, b"after-reconnect").await;
+    assert_eq!(made.lock().unwrap().len(), 2, "断线后应新建一条连接");
+    cancel.cancel();
+}
+
+/// D 型同样走连接来源:断线后 SOCKS5 新连接也能用
+#[tokio::test]
+async fn socks5_forward_survives_ssh_reconnect() {
+    let echo_port = spawn_echo_server().await;
+    let ssh_port = spawn_ssh_server().await;
+    let (source, made) = counting_source("reconnect-d", ssh_port);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (up, down) = counters();
+    let cancel = CancellationToken::new();
+    tokio::spawn(serve_local_forward(listener, source, "D".to_string(), String::new(), up, down, cancel.clone()));
+
+    async fn socks_roundtrip(port: u16, echo_port: u16, payload: &[u8]) {
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(&[5, 1, 0]).await.unwrap();
+        let mut greet = [0u8; 2];
+        c.read_exact(&mut greet).await.unwrap();
+        let mut req = vec![5, 1, 0, 1, 127, 0, 0, 1];
+        req.extend_from_slice(&echo_port.to_be_bytes());
+        c.write_all(&req).await.unwrap();
+        let mut reply = [0u8; 10];
+        c.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[..2], [5, 0], "CONNECT 应成功");
+        c.write_all(payload).await.unwrap();
+        let mut buf = vec![0u8; payload.len()];
+        tokio::time::timeout(Duration::from_secs(5), c.read_exact(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(buf, payload);
+    }
+
+    socks_roundtrip(port, echo_port, b"one").await;
+    let first = made.lock().unwrap()[0].clone();
+    let _ = first.disconnect(russh::Disconnect::ByApplication, "", "").await;
+    wait_for(|| first.is_closed(), "第一条 SSH 连接已关闭").await;
+    socks_roundtrip(port, echo_port, b"two").await;
+    assert_eq!(made.lock().unwrap().len(), 2, "断线后应新建一条连接");
+    cancel.cancel();
+}
+
+// ---- 断线重连(R) ----
+
+/// 同 counting_source,但带回这条连接的 R 转发登记表
+fn counting_r_connector(name: &'static str, ssh_port: u16) -> (RConnector, Arc<Mutex<Vec<SshHandle>>>) {
+    let made: Arc<Mutex<Vec<SshHandle>>> = Arc::new(Mutex::new(Vec::new()));
+    let m = made.clone();
+    let connector: RConnector = Arc::new(move || {
+        let m = m.clone();
+        Box::pin(async move {
+            let (h, map) = connect_full(name, ssh_port).await;
+            m.lock().unwrap().push(h.clone());
+            Ok((h, map))
+        })
+    });
+    (connector, made)
+}
+
+/// 试一次回显;连不上、被断开或超时都算失败,供重连期间反复尝试
+async fn try_echo(port: u16, payload: &[u8]) -> bool {
+    let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)).await else { return false };
+    if s.write_all(payload).await.is_err() {
+        return false;
+    }
+    let mut buf = vec![0u8; payload.len()];
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), s.read_exact(&mut buf)).await,
+        Ok(Ok(_))
+    ) && buf == payload
+}
+
+/// R 型:专用 SSH 连接断了之后,保活任务自动重连,并在服务器上重新监听**同一个端口**
+#[tokio::test]
+async fn remote_forward_survives_ssh_reconnect() {
+    let echo_port = spawn_echo_server().await;
+    let ssh_port = spawn_ssh_server().await;
+    let (connector, made) = counting_r_connector("reconnect-r", ssh_port);
+    let (up, down) = counters();
+    let cancel = CancellationToken::new();
+
+    let (port, _keeper) =
+        spawn_remote_forward(connector, 0, format!("127.0.0.1:{echo_port}"), up, down, cancel.clone())
+            .await
+            .expect("首次建立远程转发应成功");
+    assert!(try_echo(port, b"one").await, "转发生效时应能回显");
+
+    let first = made.lock().unwrap()[0].clone();
+    let _ = first.disconnect(russh::Disconnect::ByApplication, "", "").await;
+    wait_for(|| first.is_closed(), "第一条 SSH 连接已关闭").await;
+
+    // 保活任务发现断线、重连、重新请求监听原端口 —— 期间连不上是正常的,反复试
+    let mut ok = false;
+    for _ in 0..40 {
+        if try_echo(port, b"after-reconnect").await {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(ok, "重连后同一端口应恢复转发");
+    assert_eq!(made.lock().unwrap().len(), 2, "应恰好新建一条连接");
+
+    // 停用规则:保活任务退出、连接关闭,服务器上的监听随之消失,不会在后台无限重试
+    cancel.cancel();
+    let mut refused = false;
+    for _ in 0..40 {
+        if TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+            refused = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(refused, "停用后服务器上的监听应关闭");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(made.lock().unwrap().len(), 2, "停用后不应再重连");
 }
