@@ -168,6 +168,14 @@ fn n_value(args: &[&str]) -> Option<u32> {
 }
 
 /// 白名单命令里仍可能藏着写操作(sort -o)、执行(find -exec)或挂起(tail -f)
+/// journalctl 会改动日志存储的维护选项(清理、轮转、落盘、密钥、目录)
+const JOURNALCTL_MAINTENANCE: &[&str] = &[
+    "--vacuum-size", "--vacuum-files", "--vacuum-time",
+    "--rotate", "--flush", "--sync",
+    "--relinquish-var", "--smart-relinquish-var",
+    "--setup-keys", "--update-catalog",
+];
+
 fn check_args(exe: &str, args: &[&str]) -> Verdict {
     match exe {
         "find" => {
@@ -186,6 +194,9 @@ fn check_args(exe: &str, args: &[&str]) -> Verdict {
         "tail" | "head" | "journalctl" => {
             if has_short(args, 'f') || has_short(args, 'F') || has_long(args, "--follow") {
                 return Verdict::NeedsApproval("跟随模式不会自行结束");
+            }
+            if exe == "journalctl" && JOURNALCTL_MAINTENANCE.iter().any(|o| has_long(args, o)) {
+                return Verdict::NeedsApproval("journalctl 的清理/轮转/落盘等维护操作会改动日志");
             }
             Verdict::ReadOnly
         }
@@ -211,12 +222,19 @@ fn check_args(exe: &str, args: &[&str]) -> Verdict {
             if has_short(args, 's') || has_long(args, "--set") {
                 return Verdict::NeedsApproval("date 带 -s/--set 会修改系统时钟");
             }
+            // GNU / BSD date 的 `[MMDDhhmm[[CC]YY][.ss]]` 位置参数同样会设置时钟
+            if args.iter().any(|a| !a.is_empty() && a.chars().all(|c| c.is_ascii_digit() || c == '.')) {
+                return Verdict::NeedsApproval("date 带时间参数会修改系统时钟");
+            }
             Verdict::ReadOnly
         }
         // sort -o / --output 把结果写进任意文件
         "sort" => {
             if has_short(args, 'o') || has_long(args, "--output") {
                 return Verdict::NeedsApproval("sort 带 -o/--output 会写文件");
+            }
+            if has_long(args, "--compress-program") {
+                return Verdict::NeedsApproval("sort --compress-program 会运行指定的程序");
             }
             Verdict::ReadOnly
         }
@@ -645,5 +663,38 @@ mod tests {
         ro("date --utc");
         ro("git log --oneline");
         ro("netstat --tcp");
+    }
+
+    /// 白名单命令里还有几类会改远端状态的参数 (#28)
+    #[test]
+    fn state_changing_options_need_approval() {
+        // sort 写临时文件时会运行 --compress-program 指定的程序
+        need("sort -S 1 --compress-program=reboot /var/log/syslog");
+        need("sort --compress-program reboot big.txt");
+        need("sort --compress=gzip big.txt");
+        // journalctl 的维护操作会删除或改动日志存储
+        need("journalctl --vacuum-time=1s");
+        need("journalctl --vacuum-size=1K");
+        need("journalctl --vacuum-files=1");
+        need("journalctl --vac=1s");
+        need("journalctl --rotate");
+        need("journalctl --flush");
+        need("journalctl --sync");
+        need("journalctl --relinquish-var");
+        need("journalctl --smart-relinquish-var");
+        need("journalctl --setup-keys");
+        need("journalctl --update-catalog");
+        // date 直接写时间位置参数也会改系统时钟
+        need("date 010100002030");
+        need("date 0101000020.30");
+        need("date -u 010100002030");
+
+        // 正常的查询形态仍放行
+        ro("sort -n -k 2 file.txt");
+        ro("journalctl -u sshd --since today");
+        ro("journalctl -n 50 --no-pager");
+        ro("date +%s");
+        ro("date -u +%Y-%m-%d");
+        ro("date -R");
     }
 }
