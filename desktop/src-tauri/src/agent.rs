@@ -452,6 +452,44 @@ pub async fn exec_step(
     })
 }
 
+/// 认得 `{ … }` 组与 `$?` 的 POSIX 系 shell。`wrap_command` 的包装只在这些 shell 里成立
+const POSIX_SHELLS: &[&str] = &[
+    "sh", "bash", "rbash", "zsh", "dash", "ksh", "ksh93", "mksh", "pdksh", "ash", "yash", "posh", "busybox",
+];
+
+/// 探测登录 shell 的上限。exec 通道卡住时不能让任务一直停在「开始」
+const SHELL_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `echo "$SHELL"` 的输出不是 POSIX 系 shell 时返回它的名字;读不到时返回 None(无从判断,不拦)
+pub fn shell_unsupported(login_shell: &str) -> Option<String> {
+    let path = login_shell.trim();
+    if path.is_empty() {
+        return None;
+    }
+    // 登录 shell 有时以 `-bash` 的形式出现
+    let name = path.rsplit('/').next().unwrap_or(path).trim_start_matches('-');
+    (!POSIX_SHELLS.contains(&name)).then(|| name.to_string())
+}
+
+/// 起任务前确认远端登录 shell 能跑包装后的命令 (#32)。
+///
+/// 走单独的 exec 通道问 `$SHELL`,不往终端里敲东西。看的是登录 shell:用户在终端里
+/// 手动切进别的 shell 时这里看不出来。exec 通道被禁用、超时等探测失败的情况不拦 ——
+/// 宁可放行由超时兜底,也不把能用的主机挡在门外。
+pub async fn check_shell(manager: &SessionManager, session_id: &str) -> Result<()> {
+    let handle = manager.get_handle(session_id)?;
+    let probe = crate::ssh::exec_capture(&handle, "echo \"$SHELL\"");
+    let Ok(Ok(out)) = tokio::time::timeout(SHELL_PROBE_TIMEOUT, probe).await else {
+        return Ok(());
+    };
+    match shell_unsupported(&out) {
+        Some(name) => Err(AppError(format!(
+            "AGENT_SHELL_UNSUPPORTED: 远端登录 shell 是 {name},AI 分步执行只支持 bash、zsh、sh 等 POSIX 系 shell。"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// 给会话的 agent 等待状态发控制消息(停止 / 确认终端已空闲)。
 ///
 /// 只投递、不等结果:会话正处于 ZMODEM 传输等子循环时消息会被丢弃 ——
@@ -466,7 +504,7 @@ pub fn send_gate_control(manager: &SessionManager, session_id: &str, ctl: Ctl) -
 
 #[cfg(test)]
 mod tests {
-    use super::{EndProbe, StepEnd, StepOutput, wrap_command};
+    use super::{shell_unsupported, EndProbe, StepEnd, StepOutput, wrap_command};
 
     #[test]
     fn wrap_appends_apc_sentinel() {
@@ -919,5 +957,27 @@ mod tests {
         let sentinel = w.find("printf").expect("须有哨兵");
         assert!(redirect < sentinel, "重定向必须作用在命令上,不能跑到哨兵后面: {w}");
         assert!(w.contains("_KTEND:n1:"), "标记里须带 nonce: {w}");
+    }
+
+    /// 包装命令用的 `{ … }` 与 `$?` 只有 POSIX 系 shell 认。登录 shell 是 fish、csh 这类时,
+    /// 哨兵永远不会来:自动步骤每次等满超时,批准的步骤一直卡住。起任务前就要拦下 (#32)
+    #[test]
+    fn only_posix_like_login_shells_are_supported() {
+        for ok in ["/bin/bash\n", "/usr/bin/zsh", "/bin/sh", "/bin/dash", "/bin/ksh", "/bin/mksh", "/bin/ash", "/bin/rbash", "bash"] {
+            assert_eq!(shell_unsupported(ok), None, "应支持: {ok:?}");
+        }
+        // 读不到 $SHELL 时无从判断,不拦
+        assert_eq!(shell_unsupported(""), None);
+        assert_eq!(shell_unsupported("  \r\n"), None);
+        for (bad, name) in [
+            ("/usr/bin/fish\n", "fish"),
+            ("/bin/tcsh", "tcsh"),
+            ("/bin/csh", "csh"),
+            ("/usr/bin/nu", "nu"),
+            ("/usr/bin/xonsh", "xonsh"),
+            ("/usr/bin/pwsh", "pwsh"),
+        ] {
+            assert_eq!(shell_unsupported(bad).as_deref(), Some(name), "应不支持: {bad:?}");
+        }
     }
 }

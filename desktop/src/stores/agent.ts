@@ -37,6 +37,7 @@ export const useAgentStore = create<AgentState>((set, get) => {
       ipc.agentExec(sessionId, stepId, command, aiReadonly, approved),
     agentCancel: (sessionId, stepId) => ipc.agentCancel(sessionId, stepId),
     agentReset: (sessionId) => ipc.agentReset(sessionId),
+    checkShell: (sessionId) => ipc.agentCheckShell(sessionId),
     hasProvider: () => !!useAiStore.getState().activeProvider(),
     enabled: agentEnabled,
     newId: () => crypto.randomUUID(),

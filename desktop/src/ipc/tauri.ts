@@ -133,6 +133,7 @@ export function createTauriIpc(): KiteIpc {
       invoke("agent_exec", { sessionId, stepId, command, aiReadonly, approved }),
     agentCancel: (sessionId, stepId) => invoke("agent_cancel", { sessionId, stepId }),
     agentReset: (sessionId) => invoke("agent_reset", { sessionId }),
+    agentCheckShell: (sessionId) => invoke("agent_check_shell", { sessionId }),
 
     restoreTargets: () => invoke("restore_targets"),
     appQuit: () => invoke("app_quit"),

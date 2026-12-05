@@ -205,6 +205,8 @@ export interface KiteIpc {
   agentCancel(sessionId: string, stepId: string): Promise<void>;
   /** AI 分步执行:用户确认终端已空闲,后端清掉等待与残留 */
   agentReset(sessionId: string): Promise<void>;
+  /** AI 分步执行:起任务前确认远端登录 shell 是 POSIX 系,不是就 reject */
+  agentCheckShell(sessionId: string): Promise<void>;
 
   // ---- 会话恢复 / 退出 ----
   restoreTargets(): Promise<string[]>;
