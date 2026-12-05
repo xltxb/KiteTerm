@@ -3,8 +3,15 @@ import { ArrowRightLeft, Trash2 } from "lucide-react";
 import { Button, Readout, ScreenHeader, Segmented, Switch, TextInput } from "@/components/ui";
 import { fmtBytes } from "@/lib/format";
 import { useDataStore } from "@/stores/data";
-import type { ForwardRule, ForwardType } from "@/types";
-import { confirmAction } from "@/lib/dialog";
+import type { ForwardRule, ForwardType, Host } from "@/types";
+import { confirmAction, showError } from "@/lib/dialog";
+import { PasswordModal } from "@/screens/hosts/PasswordModal";
+
+/** 经由主机未配置密钥、需要输入密码才能启用的那次操作 */
+interface PasswordPrompt {
+  host: Host;
+  retry: (password: string) => Promise<void>;
+}
 
 function ruleText(f: ForwardRule): string {
   if (f.type === "D") return `SOCKS5 · localhost:${f.localPort}`;
@@ -18,6 +25,38 @@ export function ForwardsScreen() {
   const [localPort, setLocalPort] = useState("");
   const [target, setTarget] = useState("");
   const [via, setVia] = useState("");
+  const [prompt, setPrompt] = useState<PasswordPrompt | null>(null);
+  const [pwError, setPwError] = useState<string | null>(null);
+  const [pwBusy, setPwBusy] = useState(false);
+
+  /** 执行启用 / 创建;经由主机只配了密码时弹密码框,带着密码重试 */
+  const runWithPassword = async (hostId: string, action: (password?: string) => Promise<void>) => {
+    try {
+      await action();
+    } catch (err) {
+      const msg = String(err);
+      const host = hosts.find((h) => h.id === hostId);
+      if (msg.includes("PASSWORD_REQUIRED") && host) {
+        setPwError(null);
+        setPrompt({ host, retry: action });
+      } else {
+        void showError(msg, "启用转发失败");
+      }
+    }
+  };
+
+  const submitPassword = async (password: string) => {
+    if (!prompt) return;
+    setPwBusy(true);
+    try {
+      await prompt.retry(password);
+      setPrompt(null);
+    } catch (err) {
+      setPwError(String(err)); // 密码错误等:留在弹框里重输
+    } finally {
+      setPwBusy(false);
+    }
+  };
 
   const activeCount = forwards.filter((f) => f.enabled).length;
   const hostName = (id: string) => hosts.find((h) => h.id === id)?.name ?? id;
@@ -52,10 +91,15 @@ export function ForwardsScreen() {
             <Button
               variant="primary"
               disabled={!valid}
-              onClick={async () => {
-                await createForward({ type, localPort: Number(localPort), target: type === "D" ? "" : target, viaHostId: via });
-                setLocalPort(""); setTarget("");
-              }}
+              onClick={() =>
+                runWithPassword(via, async (password) => {
+                  await createForward(
+                    { type, localPort: Number(localPort), target: type === "D" ? "" : target, viaHostId: via },
+                    password,
+                  );
+                  setLocalPort(""); setTarget("");
+                })
+              }
             >
               创建
             </Button>
@@ -86,7 +130,14 @@ export function ForwardsScreen() {
                 <span className={f.enabled ? "dot-sm dot-ok" : "dot-sm"} />
                 {f.enabled ? "活跃" : "已停用"}
               </span>
-              <Switch on={f.enabled} onChange={(on) => void toggleForward(f.id, on)} />
+              <Switch
+                on={f.enabled}
+                onChange={(on) =>
+                  on
+                    ? void runWithPassword(f.viaHostId, (password) => toggleForward(f.id, true, password))
+                    : void toggleForward(f.id, false).catch((err) => showError(String(err), "停用转发失败"))
+                }
+              />
               <div
                 className="icon-btn sm plain"
                 onClick={async () => { if (await confirmAction("删除该转发规则?", "删除转发规则")) await deleteForward(f.id); }}
@@ -99,8 +150,18 @@ export function ForwardsScreen() {
 
         <div className="row gap-8 fs-sm t-faint mt-12">
           <ArrowRightLeft size={13} />
-          规则随主机配置一并云同步;断线重连后自动恢复活跃规则。
+          规则随主机配置一并云同步;SSH 断线后自动重连,活跃规则不受影响。
+          只配了密码的主机,密码仅在规则运行期间保存在内存里,不落盘。
         </div>
+        {prompt && (
+          <PasswordModal
+            host={prompt.host}
+            error={pwError}
+            busy={pwBusy}
+            onSubmit={(pw) => void submitPassword(pw)}
+            onClose={() => setPrompt(null)}
+          />
+        )}
       </div>
     </div>
   );

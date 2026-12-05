@@ -153,17 +153,25 @@ pub async fn create_forward(
     app: AppHandle,
     state: State<'_, AppState>,
     rule: ForwardInput,
+    password: Option<String>,
 ) -> Result<ForwardRule> {
     let saved = state.db.insert_forward(&rule)?;
-    forward::start_forward(
+    if let Err(e) = forward::start_forward(
         app,
         state.db.clone(),
         state.vault.clone(),
         state.sessions.clone(),
         state.forwards.clone(),
         saved.clone(),
+        password.map(zeroize::Zeroizing::new),
     )
-    .await?;
+    .await
+    {
+        // 创建要么成功运行、要么什么都不留:没跑起来就删掉刚保存的规则。
+        // 前端收到 PASSWORD_REQUIRED 会弹密码框、带着密码重新创建,留着的话会多出一条重复规则
+        let _ = state.db.delete_forward(&saved.id);
+        return Err(e);
+    }
     Ok(saved)
 }
 
@@ -173,6 +181,7 @@ pub async fn toggle_forward(
     state: State<'_, AppState>,
     id: String,
     enabled: bool,
+    password: Option<String>,
 ) -> Result<()> {
     state.db.set_forward_enabled(&id, enabled)?;
     if enabled {
@@ -189,8 +198,13 @@ pub async fn toggle_forward(
             state.sessions.clone(),
             state.forwards.clone(),
             rule,
+            password.map(zeroize::Zeroizing::new),
         )
-        .await?;
+        .await
+        .inspect_err(|_| {
+            // 没跑起来就别显示为启用
+            let _ = state.db.set_forward_enabled(&id, false);
+        })?;
     } else {
         state.forwards.stop(&state.db, &id);
     }

@@ -7,6 +7,8 @@
 mod e2e;
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -15,6 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 use crate::db::Db;
 use crate::error::{AppError, Result};
@@ -52,12 +55,115 @@ impl ForwardManager {
     }
 }
 
+pub(crate) type SshHandle = Arc<russh::client::Handle<ClientHandler>>;
+type ConnectFutureOf<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
+/// 建立(或取得)一条 SSH 连接的回调。每次重连都会再调一次
+pub(crate) type ConnectorOf<T> = Arc<dyn Fn() -> ConnectFutureOf<T> + Send + Sync>;
+/// L / D 用:到转发所经主机的连接
+pub(crate) type Connector = ConnectorOf<SshHandle>;
+/// R 用:专用连接,连同它的 R 登记表
+pub(crate) type RConnector = ConnectorOf<(SshHandle, crate::ssh::RForwardMap)>;
+
+/// 单次建连的上限。主机接受了 TCP 却卡在 SSH 握手时,不加上限会一直等下去:
+/// L / D 的连接来源持锁建连,会堵住这条规则后续所有转发连接;R 的保活任务也走不到下一次重试
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// 给建连回调套上超时
+pub(crate) fn with_timeout<T: Send + 'static>(connect: ConnectorOf<T>, limit: std::time::Duration) -> ConnectorOf<T> {
+    Arc::new(move || {
+        let attempt = connect();
+        Box::pin(async move {
+            tokio::time::timeout(limit, attempt)
+                .await
+                .map_err(|_| AppError(format!("连接主机超时({} 秒)", limit.as_secs_f32())))?
+        })
+    })
+}
+
+/// L / D 规则的建连回调:优先复用该主机的活跃会话,否则新建连接。
+///
+/// `password` 是用户启用规则时输入的密码(主机未配置密钥时才有),**只在这条规则运行期间
+/// 保存在内存里**,供断线后重连使用:回调随转发任务一起释放,`Zeroizing` 在释放时清零。
+/// 不落库 —— 应用重启后这类规则仍需重新输入密码。
+pub(crate) fn host_connector(
+    db: Arc<Db>,
+    vault: Arc<Vault>,
+    sessions: Arc<SessionManager>,
+    host_id: String,
+    password: Option<Zeroizing<String>>,
+) -> Connector {
+    let password = Arc::new(password);
+    with_timeout(
+        Arc::new(move || {
+            let (db, vault, sessions, host_id, password) =
+                (db.clone(), vault.clone(), sessions.clone(), host_id.clone(), password.clone());
+            Box::pin(async move {
+                let pw = password.as_ref().as_ref().map(|p| p.as_str());
+                handle_for_host(&db, &vault, &sessions, &host_id, pw).await
+            })
+        }),
+        CONNECT_TIMEOUT,
+    )
+}
+
+/// R 规则的建连回调:每次新建一条专用连接。`password` 的保存方式同 `host_connector`
+pub(crate) fn remote_host_connector(
+    db: Arc<Db>,
+    vault: Arc<Vault>,
+    host_id: String,
+    password: Option<Zeroizing<String>>,
+) -> RConnector {
+    let password = Arc::new(password);
+    with_timeout(
+        Arc::new(move || {
+            let (db, vault, host_id, password) = (db.clone(), vault.clone(), host_id.clone(), password.clone());
+            Box::pin(async move {
+                let pw = password.as_ref().as_ref().map(|p| p.as_str());
+                let (handle, _, _, r_targets) = ssh::connect_host_full(db, &vault, &host_id, pw).await?;
+                Ok((handle, r_targets))
+            })
+        }),
+        CONNECT_TIMEOUT,
+    )
+}
+
+/// L / D 转发的 SSH 连接来源:缓存一条连接,发现它断了就重新建立。
+///
+/// 转发规则的寿命远长于一条 SSH 连接 —— 电脑休眠、网络切换、服务器重启都会让连接断掉。
+/// 早先每条规则启动时取一次连接、之后一直用它,连接一断规则就失效,只能手动停用再启用。
+/// 现在每条新进来的转发连接都向这里要连接,断了就自动换一条新的,规则本身不受影响。
+pub(crate) struct HandleSource {
+    current: tokio::sync::Mutex<Option<SshHandle>>,
+    connect: Connector,
+}
+
+impl HandleSource {
+    pub(crate) fn new(connect: Connector) -> Self {
+        Self { current: tokio::sync::Mutex::new(None), connect }
+    }
+
+    /// 取一条可用的连接。缓存的那条还活着就复用;断了(或还没有)就新建并缓存。
+    /// 持锁建连:同时进来的多个转发连接只会触发一次重连,不会各建一条
+    pub(crate) async fn get(&self) -> Result<SshHandle> {
+        let mut cur = self.current.lock().await;
+        if let Some(h) = cur.as_ref() {
+            if !h.is_closed() {
+                return Ok(h.clone());
+            }
+        }
+        let h = (self.connect)().await?;
+        *cur = Some(h.clone());
+        Ok(h)
+    }
+}
+
 /// 找到可用的 SSH 连接:优先复用该主机的活跃会话,否则新建专用连接
 async fn handle_for_host(
     db: &Arc<Db>,
     vault: &Vault,
     sessions: &SessionManager,
     host_id: &str,
+    password: Option<&str>,
 ) -> Result<Arc<russh::client::Handle<ClientHandler>>> {
     let existing = {
         let s = sessions.sessions.lock().unwrap();
@@ -68,7 +174,7 @@ async fn handle_for_host(
     if let Some(h) = existing {
         return Ok(h);
     }
-    let (h, _, _) = ssh::connect_host(db.clone(), vault, host_id, None).await?;
+    let (h, _, _) = ssh::connect_host(db.clone(), vault, host_id, password).await?;
     Ok(h)
 }
 
@@ -90,6 +196,7 @@ pub fn spawn_restore_enabled<R: Runtime>(
                 sessions.clone(),
                 forwards.clone(),
                 rule.clone(),
+                None, // 启动恢复时没有密码:只配了密码的主机会恢复失败并被置为停用
             )
             .await
             {
@@ -135,56 +242,36 @@ pub async fn start_forward<R: Runtime>(
     sessions: Arc<SessionManager>,
     forwards: Arc<ForwardManager>,
     rule: ForwardRule,
+    password: Option<Zeroizing<String>>,
 ) -> Result<()> {
     if rule.kind == "R" {
-        return start_remote_forward(app, db, vault, forwards, rule).await;
+        return start_remote_forward(app, db, vault, forwards, rule, password).await;
     }
-    let handle = handle_for_host(&db, &vault, &sessions, &rule.via_host_id).await?;
+    let source = Arc::new(HandleSource::new(host_connector(
+        db.clone(),
+        vault.clone(),
+        sessions.clone(),
+        rule.via_host_id.clone(),
+        password,
+    )));
+    // 启用时先连一次:主机连不上就当场报错,而不是等第一条转发连接进来才发现
+    source.get().await?;
     let listener = TcpListener::bind(("127.0.0.1", rule.local_port))
         .await
         .map_err(|e| AppError(format!("监听 127.0.0.1:{} 失败: {e}", rule.local_port)))?;
 
     let up = Arc::new(AtomicU64::new(0));
     let down = Arc::new(AtomicU64::new(0));
-    let (t_up, t_down) = (up.clone(), down.clone());
-    let kind = rule.kind.clone();
-    let target = rule.target.clone();
     let cancel = CancellationToken::new();
-    let accept_cancel = cancel.clone();
-
-    let task = tokio::spawn(async move {
-        loop {
-            let accepted = tokio::select! {
-                _ = accept_cancel.cancelled() => break,
-                r = listener.accept() => r,
-            };
-            let Ok((stream, peer)) = accepted else { break };
-            let handle = handle.clone();
-            let kind = kind.clone();
-            let target = target.clone();
-            let (up, down) = (t_up.clone(), t_down.clone());
-            // 子令牌:规则停用时连同这条连接一起取消,select 落空即 drop 掉
-            // stream 与 SSH channel,双向搬运随之结束
-            let conn_cancel = accept_cancel.child_token();
-            tokio::spawn(async move {
-                let conn = async {
-                    if kind == "D" {
-                        socks5_conn(handle, stream, peer.port(), up, down).await
-                    } else {
-                        direct_conn(handle, stream, peer.port(), &target, up, down).await
-                    }
-                };
-                tokio::select! {
-                    _ = conn_cancel.cancelled() => {}
-                    r = conn => {
-                        if let Err(e) = r {
-                            eprintln!("[forward] 连接处理失败: {e}");
-                        }
-                    }
-                }
-            });
-        }
-    });
+    let task = tokio::spawn(serve_local_forward(
+        listener,
+        source,
+        rule.kind.clone(),
+        rule.target.clone(),
+        up.clone(),
+        down.clone(),
+        cancel.clone(),
+    ));
 
     forwards.active.lock().unwrap().insert(
         rule.id.clone(),
@@ -192,6 +279,53 @@ pub async fn start_forward<R: Runtime>(
     );
     spawn_traffic_flush(app, db, rule.id.clone(), up, down);
     Ok(())
+}
+
+/// L / D 转发的 accept 循环:每条进来的连接向 `source` 要一条可用的 SSH 连接再转发。
+/// SSH 连接断了由 `source` 重建,规则本身一直在。从 `start_forward` 拆出来,
+/// 是因为那边要 `AppHandle`,端到端测试拿不到。
+pub(crate) async fn serve_local_forward(
+    listener: TcpListener,
+    source: Arc<HandleSource>,
+    kind: String,
+    target: String,
+    up: Arc<AtomicU64>,
+    down: Arc<AtomicU64>,
+    cancel: CancellationToken,
+) {
+    loop {
+        let accepted = tokio::select! {
+            _ = cancel.cancelled() => break,
+            r = listener.accept() => r,
+        };
+        let Ok((stream, peer)) = accepted else { break };
+        let source = source.clone();
+        let kind = kind.clone();
+        let target = target.clone();
+        let (up, down) = (up.clone(), down.clone());
+        // 子令牌:规则停用时连同这条连接一起取消,select 落空即 drop 掉
+        // stream 与 SSH channel,双向搬运随之结束
+        let conn_cancel = cancel.child_token();
+        tokio::spawn(async move {
+            let conn = async {
+                // 在各自的任务里取连接:重连可能要几秒,不能卡住 accept 循环
+                let handle = source.get().await?;
+                if kind == "D" {
+                    socks5_conn(handle, stream, peer.port(), up, down).await
+                } else {
+                    direct_conn(handle, stream, peer.port(), &target, up, down).await
+                }
+            };
+            tokio::select! {
+                _ = conn_cancel.cancelled() => {}
+                r = conn => {
+                    if let Err(e) = r {
+                        eprintln!("[forward] 连接处理失败: {e}");
+                    }
+                }
+            }
+        });
+    }
 }
 
 /// R 型远程转发:让服务器监听 rule.local_port,进站连接经 SSH 回送到本地 rule.target。
@@ -202,28 +336,106 @@ async fn start_remote_forward<R: Runtime>(
     vault: Arc<Vault>,
     forwards: Arc<ForwardManager>,
     rule: ForwardRule,
+    password: Option<Zeroizing<String>>,
 ) -> Result<()> {
-    let (handle, _, _, r_targets) =
-        ssh::connect_host_full(db.clone(), &vault, &rule.via_host_id, None).await?;
+    let connector = remote_host_connector(db.clone(), vault.clone(), rule.via_host_id.clone(), password);
     let up = Arc::new(AtomicU64::new(0));
     let down = Arc::new(AtomicU64::new(0));
-    open_remote_forward(&handle, &r_targets, rule.local_port, &rule.target, up.clone(), down.clone())
-        .await?; // 规则总是指定端口,返回值即 rule.local_port
-
-    // keeper:持有专用连接;取消(或 abort)后丢弃 handle → 连接关闭,远端监听随之
-    // 失效,服务器侧已建立的 channel 也一并断开
     let cancel = CancellationToken::new();
-    let keeper_cancel = cancel.clone();
-    let task = tokio::spawn(async move {
-        let _keep = handle;
-        keeper_cancel.cancelled().await;
-    });
+    // 规则总是指定端口,返回值即 rule.local_port
+    let (_port, task) = spawn_remote_forward(
+        connector,
+        rule.local_port,
+        rule.target.clone(),
+        up.clone(),
+        down.clone(),
+        cancel.clone(),
+    )
+    .await?;
     forwards.active.lock().unwrap().insert(
         rule.id.clone(),
         ActiveForward { task, cancel, up: up.clone(), down: down.clone() },
     );
     spawn_traffic_flush(app, db, rule.id.clone(), up, down);
     Ok(())
+}
+
+/// 保活任务检查连接是否断开的间隔
+const R_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+/// 重连退避:失败后从 1 秒起翻倍,最长 30 秒一次
+const R_RETRY_MIN: std::time::Duration = std::time::Duration::from_secs(1);
+const R_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 建立 R 转发并启动保活任务,返回服务器实际监听的端口与保活任务。
+///
+/// 首次建立失败直接报错(启用规则时当场告诉用户)。之后保活任务持有专用连接;
+/// 连接断了就按退避间隔重连,并在服务器上重新请求监听**同一个端口** —— 远端用户
+/// 记住的端口不变。`cancel` 落下时保活任务退出,丢弃连接,服务器上的监听随之关闭。
+pub(crate) async fn spawn_remote_forward(
+    connect: RConnector,
+    remote_port: u16,
+    target: String,
+    up: Arc<AtomicU64>,
+    down: Arc<AtomicU64>,
+    cancel: CancellationToken,
+) -> Result<(u16, JoinHandle<()>)> {
+    let (handle, r_targets) = connect().await?;
+    let port = open_remote_forward(&handle, &r_targets, remote_port, &target, up.clone(), down.clone()).await?;
+    let task = tokio::spawn(remote_keeper(connect, handle, port, target, up, down, cancel));
+    Ok((port, task))
+}
+
+async fn remote_keeper(
+    connect: RConnector,
+    mut handle: SshHandle,
+    port: u16,
+    target: String,
+    up: Arc<AtomicU64>,
+    down: Arc<AtomicU64>,
+    cancel: CancellationToken,
+) {
+    loop {
+        // 守着当前连接,直到它断开或规则停用
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    // 主动断开,不靠「最后一份引用被丢弃时自动关闭」:
+                    // 别处若还持有这条连接的引用,只丢自己这份关不掉它,服务器上的监听就会一直开着
+                    let _ = handle.disconnect(russh::Disconnect::ByApplication, "转发规则已停用", "").await;
+                    return;
+                }
+                _ = tokio::time::sleep(R_CHECK_INTERVAL) => {}
+            }
+            if handle.is_closed() {
+                break;
+            }
+        }
+        // 断了:退避重连,连上后在服务器上重新监听原端口
+        let mut delay = R_RETRY_MIN;
+        loop {
+            let attempt = async {
+                let (h, r_targets) = connect().await?;
+                open_remote_forward(&h, &r_targets, port, &target, up.clone(), down.clone()).await?;
+                Ok::<_, AppError>(h)
+            };
+            let result = tokio::select! {
+                _ = cancel.cancelled() => return,
+                r = attempt => r,
+            };
+            match result {
+                Ok(h) => {
+                    handle = h;
+                    break;
+                }
+                Err(e) => eprintln!("[forward:R] 重连 127.0.0.1:{port} 失败,{}s 后重试: {e}", delay.as_secs()),
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            delay = (delay * 2).min(R_RETRY_MAX);
+        }
+    }
 }
 
 /// R 型的核心:在这条连接的登记表里记下「远端端口 → 本地目标」,并请服务器监听
