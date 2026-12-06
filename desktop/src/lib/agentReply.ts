@@ -16,12 +16,13 @@ const MAX_COMMAND_LEN = 4096;
  *  能让用户只看到第一行就批准,实际执行的却是多条;零宽与双向控制字符能直接伪装
  *  命令原文;NUL 可能让渲染在中途截断。
  *
- *  保留 \t(U+0009)—— 制表符在命令里是合法的空白。
+ *  \t(U+0009)同样要拦:命令是当作键盘输入写进终端的,制表符会触发 shell 的 Tab 补全,
+ *  `r<Tab>m -rf x` 在卡片上像 `r m -rf x`,注入后却可能变成 `rm -rf x`。
  *
  *  这与 Rust 侧 cmdguard.rs 的 is_deceptive 是同一套字符集:那边守自动执行路径,
  *  这边守批准路径(批准的命令不过 cmdguard)。 */
 const DECEPTIVE =
-  /[\u0000-\u0008\u000A-\u001F\u007F-\u009F\u200B-\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069\uFEFF]/;
+  /[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069\uFEFF]/;
 
 export interface AgentNext {
   intent: string;
@@ -78,7 +79,7 @@ export function parseAgentReply(raw: string): AgentReply | { error: string } {
     return { error: `AI 给出的命令过长(${command.length} 字符,上限 ${MAX_COMMAND_LEN})` };
   }
   if (DECEPTIVE.test(command)) {
-    return { error: "AI 给出的命令含换行或不可见字符,一步只能是一条命令" };
+    return { error: "AI 给出的命令含换行、制表符或不可见字符,一步只能是一条命令" };
   }
 
   return {

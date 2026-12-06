@@ -170,7 +170,7 @@ pub(crate) fn is_deceptive(c: char) -> bool {
         | '\u{200B}'..='\u{200F}'  // 零宽字符 + 方向标记
         | '\u{2028}' | '\u{2029}'  // 行/段分隔符 —— 是 Zl/Zp,is_control() 不认
         | '\u{FEFF}'               // 零宽不换行空格
-    ) || (c.is_control() && c != '\t')
+    ) || c.is_control() // 含 \t:命令是当作键盘输入写进终端的,制表符会触发 Tab 补全
 }
 
 /// 参数里是否出现某个短选项。
@@ -550,6 +550,7 @@ mod tests {
         need("");
         need("   ");
         need("\t\n");
+        need("ls\t-la");                    // 制表符会触发 Tab 补全
         need(&"ls ".repeat(5000));  // 超长
     }
 
