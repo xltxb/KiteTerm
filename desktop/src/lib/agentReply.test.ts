@@ -109,12 +109,11 @@ check("error" in parseAgentReply(
   '{"analysis":"a","done":false,"next":{"intent":"i","command":"ls\\u202Etxt.elif","readonly":true}}'),
   "命令含 RTL override 应报错");
 
-// 制表符是合法空白,不能误伤
-{
-  const r = parseAgentReply(
-    '{"analysis":"a","done":false,"next":{"intent":"i","command":"grep\\tfoo\\tfile","readonly":true}}');
-  check(!("error" in r), "制表符不该被拦");
-}
+// 制表符写进终端会触发 shell 的 Tab 补全:`r<Tab>m -rf x` 看起来像 `r m -rf x`,
+// 注入后却可能被补全成 `rm -rf x`。卡片上显示的不是实际执行的命令,必须拦
+check("error" in parseAgentReply(
+  '{"analysis":"a","done":false,"next":{"intent":"i","command":"r\\tm -rf /tmp/x","readonly":false}}'),
+  "命令含制表符应报错");
 
 // 带空格的命令必须通过 —— 这是最常见的形态。
 // 之前 DECEPTIVE 里混进过一个字面空格,导致任何带参数的命令都被拒、功能上线即死,

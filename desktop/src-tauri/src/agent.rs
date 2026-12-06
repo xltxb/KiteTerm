@@ -452,42 +452,37 @@ pub async fn exec_step(
     })
 }
 
-/// 认得 `{ … }` 组与 `$?` 的 POSIX 系 shell。`wrap_command` 的包装只在这些 shell 里成立
-const POSIX_SHELLS: &[&str] = &[
-    "sh", "bash", "rbash", "zsh", "dash", "ksh", "ksh93", "mksh", "pdksh", "ash", "yash", "posh", "busybox",
-];
-
 /// 探测登录 shell 的上限。exec 通道卡住时不能让任务一直停在「开始」
 const SHELL_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// `echo "$SHELL"` 的输出不是 POSIX 系 shell 时返回它的名字;读不到时返回 None(无从判断,不拦)
-pub fn shell_unsupported(login_shell: &str) -> Option<String> {
-    let path = login_shell.trim();
-    if path.is_empty() {
-        return None;
+/// 探测命令:直接执行 `wrap_command` 依赖的语法(`{ … }` 组与 `$?`),跑通了才打印标记。
+///
+/// 不按 `$SHELL` 的名字判断:Nushell 不认 `$SHELL` 这种写法,读出来是空的,而空值只能
+/// 当「无从判断」;按名字列清单还会误伤没列进去的 POSIX 系 shell。看语法能不能跑最直接。
+pub const SHELL_PROBE: &str = "{ true; }; printf 'KTPOSIX:%s:%s\\n' \"$?\" \"$SHELL\"";
+
+/// 根据 [`SHELL_PROBE`] 的输出判断远端 shell 能不能跑包装后的命令
+pub fn shell_probe_verdict(out: &str) -> std::result::Result<(), String> {
+    if out.contains("KTPOSIX:0:") {
+        return Ok(());
     }
-    // 登录 shell 有时以 `-bash` 的形式出现
-    let name = path.rsplit('/').next().unwrap_or(path).trim_start_matches('-');
-    (!POSIX_SHELLS.contains(&name)).then(|| name.to_string())
+    Err("远端登录 shell 不是 bash、zsh、sh 等 POSIX 系 shell(如 fish、csh、Nushell),\
+         AI 分步执行用不了。"
+        .to_string())
 }
 
 /// 起任务前确认远端登录 shell 能跑包装后的命令 (#32)。
 ///
-/// 走单独的 exec 通道问 `$SHELL`,不往终端里敲东西。看的是登录 shell:用户在终端里
-/// 手动切进别的 shell 时这里看不出来。exec 通道被禁用、超时等探测失败的情况不拦 ——
+/// 走单独的 exec 通道,不往终端里敲东西。看的是登录 shell:用户在终端里手动切进
+/// 别的 shell 时这里看不出来。exec 通道打不开、超时这类探测本身失败的情况不拦 ——
 /// 宁可放行由超时兜底,也不把能用的主机挡在门外。
 pub async fn check_shell(manager: &SessionManager, session_id: &str) -> Result<()> {
     let handle = manager.get_handle(session_id)?;
-    let probe = crate::ssh::exec_capture(&handle, "echo \"$SHELL\"");
+    let probe = crate::ssh::exec_capture(&handle, SHELL_PROBE);
     let Ok(Ok(out)) = tokio::time::timeout(SHELL_PROBE_TIMEOUT, probe).await else {
         return Ok(());
     };
-    match shell_unsupported(&out) {
-        Some(name) => Err(AppError(format!(
-            "AGENT_SHELL_UNSUPPORTED: 远端登录 shell 是 {name},AI 分步执行只支持 bash、zsh、sh 等 POSIX 系 shell。"
-        ))),
-        None => Ok(()),
-    }
+    shell_probe_verdict(&out).map_err(|msg| AppError(format!("AGENT_SHELL_UNSUPPORTED: {msg}")))
 }
 
 /// 给会话的 agent 等待状态发控制消息(停止 / 确认终端已空闲)。
@@ -504,7 +499,7 @@ pub fn send_gate_control(manager: &SessionManager, session_id: &str, ctl: Ctl) -
 
 #[cfg(test)]
 mod tests {
-    use super::{shell_unsupported, EndProbe, StepEnd, StepOutput, wrap_command};
+    use super::{shell_probe_verdict, EndProbe, SHELL_PROBE, StepEnd, StepOutput, wrap_command};
 
     #[test]
     fn wrap_appends_apc_sentinel() {
@@ -959,25 +954,22 @@ mod tests {
         assert!(w.contains("_KTEND:n1:"), "标记里须带 nonce: {w}");
     }
 
-    /// 包装命令用的 `{ … }` 与 `$?` 只有 POSIX 系 shell 认。登录 shell 是 fish、csh 这类时,
-    /// 哨兵永远不会来:自动步骤每次等满超时,批准的步骤一直卡住。起任务前就要拦下 (#32)
+    /// 包装命令用的 `{ … }` 与 `$?` 只有 POSIX 系 shell 认。登录 shell 是 fish、csh、Nushell
+    /// 这类时,哨兵永远不会来:自动步骤每次等满超时,批准的步骤一直卡住。起任务前就要拦下 (#32)。
+    ///
+    /// 不靠 `$SHELL` 的名字判断 —— Nushell 不认 `$SHELL` 这种写法,输出是空的,
+    /// 空输出又只能当「无从判断」放行。直接执行包装用到的语法,看它跑不跑得通
     #[test]
-    fn only_posix_like_login_shells_are_supported() {
-        for ok in ["/bin/bash\n", "/usr/bin/zsh", "/bin/sh", "/bin/dash", "/bin/ksh", "/bin/mksh", "/bin/ash", "/bin/rbash", "bash"] {
-            assert_eq!(shell_unsupported(ok), None, "应支持: {ok:?}");
-        }
-        // 读不到 $SHELL 时无从判断,不拦
-        assert_eq!(shell_unsupported(""), None);
-        assert_eq!(shell_unsupported("  \r\n"), None);
-        for (bad, name) in [
-            ("/usr/bin/fish\n", "fish"),
-            ("/bin/tcsh", "tcsh"),
-            ("/bin/csh", "csh"),
-            ("/usr/bin/nu", "nu"),
-            ("/usr/bin/xonsh", "xonsh"),
-            ("/usr/bin/pwsh", "pwsh"),
-        ] {
-            assert_eq!(shell_unsupported(bad).as_deref(), Some(name), "应不支持: {bad:?}");
-        }
+    fn shell_probe_runs_the_syntax_the_wrapper_needs() {
+        assert!(SHELL_PROBE.contains("{ ") && SHELL_PROBE.contains("$?"), "探测须用到包装依赖的语法: {SHELL_PROBE}");
+        assert_eq!(shell_probe_verdict("KTPOSIX:0:/bin/bash\n"), Ok(()));
+        assert_eq!(shell_probe_verdict("KTPOSIX:0:\n"), Ok(()), "读不到 $SHELL 但语法能跑,照样支持");
+        assert_eq!(shell_probe_verdict("来自 .bashrc 的问候\nKTPOSIX:0:/usr/bin/zsh\n"), Ok(()));
+        // fish、Nushell 解析失败,stdout 什么都没有
+        assert!(shell_probe_verdict("").is_err());
+        assert!(shell_probe_verdict("  \r\n").is_err());
+        // csh 一类跳过了花括号但继续往下跑,$? 不是 0
+        assert!(shell_probe_verdict("KTPOSIX:1:/bin/tcsh\n").is_err());
+        assert!(shell_probe_verdict("$SHELL").is_err());
     }
 }
