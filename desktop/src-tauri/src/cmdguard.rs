@@ -156,6 +156,8 @@ const SECRET_NAMES: &[&str] = &[
     ".ssh", ".gnupg", ".aws", ".kube", ".docker", "private",
     "shadow", "gshadow", "sudoers", "environ",
     ".env", ".netrc", ".pgpass", ".git-credentials", ".npmrc", ".pypirc",
+    // GitHub CLI 在没有系统钥匙串时把令牌明文存在 ~/.config/gh/hosts.yml
+    "hosts.yml", ".vault-token", "gcloud", ".azure",
 ];
 const SECRET_PREFIXES: &[&str] = &["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".env."];
 const SECRET_SUFFIXES: &[&str] = &[".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", "_history"];
@@ -239,6 +241,15 @@ fn check_args(exe: &str, args: &[&str]) -> Verdict {
             }
             if exe == "journalctl" && JOURNALCTL_MAINTENANCE.iter().any(|o| has_long(args, o)) {
                 return Verdict::NeedsApproval("journalctl 的清理/轮转/落盘等维护操作会改动日志");
+            }
+            // --cursor-file 会把游标写进指定文件。不能直接用 has_long:`--cursor` 本身是
+            // 另一个只读选项,按缩写规则会被当成 --cursor-file 的前缀
+            let cursor_file = args.iter().any(|a| {
+                let opt = a.split('=').next().unwrap_or(a);
+                opt.starts_with("--cursor-") && "--cursor-file".starts_with(opt)
+            });
+            if exe == "journalctl" && cursor_file {
+                return Verdict::NeedsApproval("journalctl --cursor-file 会写文件");
             }
             Verdict::ReadOnly
         }
@@ -341,9 +352,15 @@ fn check_args(exe: &str, args: &[&str]) -> Verdict {
         }
         // 包管理只放行查询子命令 —— dpkg -i / rpm -U / apt install 都是写操作
         "ps" => {
-            // BSD 风格的 e 修饰符会把每个进程的环境变量一起打出来
-            if args.iter().any(|a| !a.starts_with('-') && a.contains('e')) {
-                return Verdict::NeedsApproval("ps 的 e 修饰符会显示进程的环境变量");
+            // BSD 风格的 e 修饰符(`ps auxe`)与 macOS 的 -E 会把每个进程的环境变量一起打出来。
+            // BSD 风格的选项组只出现在开头、不带 `-`;之后不带 `-` 的是选项值(`-o pid,etime`),
+            // 里面的字母 e 不是修饰符
+            let bsd_e = args
+                .iter()
+                .take_while(|a| !a.starts_with('-'))
+                .any(|a| a.contains('e'));
+            if bsd_e || has_short(args, 'E') {
+                return Verdict::NeedsApproval("ps 的 e / -E 会显示进程的环境变量");
             }
             Verdict::ReadOnly
         }
@@ -798,5 +815,37 @@ mod tests {
         ro("ps -ef");
         ro("ls -la /etc/nginx/sites-enabled");
         ro("cat /srv/app/environment.md");
+    }
+
+    /// PR #33 合并后的审查补漏
+    #[test]
+    fn review_followups_after_pr33() {
+        // macOS 的 ps -E 同样会打出进程的环境变量
+        need("ps -E");
+        need("ps -ax -E");
+        need("ps -axE");
+        // BSD 风格的 e 修饰符照旧要批准
+        need("ps auxe");
+        need("ps e");
+        need("ps eww");
+        // 选项值里的字母 e 不是修饰符,不能误拦
+        ro("ps -o user,pid");
+        ro("ps -o pid,etime");
+        ro("ps -eo pid,user,etime,cmd");
+        ro("ps -ef");
+        ro("ps -u www-data");
+
+        // journalctl --cursor-file 会把游标写进指定文件
+        need("journalctl --cursor-file=/tmp/agent-cursor");
+        need("journalctl -n 10 --cursor-file /tmp/c");
+        need("journalctl --cursor-f=/tmp/c");
+        ro("journalctl --cursor=s=abc");
+        ro("journalctl --after-cursor=s=abc");
+
+        // 常见的明文凭据文件
+        need("cat ~/.config/gh/hosts.yml");
+        need("cat ~/.vault-token");
+        need("ls ~/.config/gcloud");
+        need("cat ~/.azure/accessTokens.json");
     }
 }
