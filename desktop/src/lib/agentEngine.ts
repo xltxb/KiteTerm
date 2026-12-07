@@ -358,6 +358,9 @@ export function createAgentEngine(deps: EngineDeps) {
       try {
         await deps.checkShell(sessionId);
       } catch (e) {
+        // 探测期间用户可能已经点了停止:那时结束原因是「已按你的要求停止」,不能被改写 (#40)
+        const t = taskOf(sessionId, runId);
+        if (!t || t.stopped) return;
         return finish(sessionId, runId, stripCode(e));
       }
       await safeRun(sessionId, runId);

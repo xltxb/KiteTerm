@@ -15,7 +15,7 @@ function deferred<T>(): Deferred<T> {
 }
 const tick = async () => { for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0)); };
 
-function env(opts: { holdReset?: boolean; shellError?: string } = {}) {
+function env(opts: { holdReset?: boolean; shellError?: string; holdShell?: boolean } = {}) {
   const tasks: Record<string, AgentTask> = {};
   const asks: { content: string; d: Deferred<string> }[] = [];
   const execs: { sessionId: string; stepId: string; command: string; approved: boolean; d: Deferred<AgentStepResult> }[] = [];
@@ -23,6 +23,8 @@ function env(opts: { holdReset?: boolean; shellError?: string } = {}) {
   const resets: string[] = [];
   /** holdReset 时 agentReset 挂起,直到测试调用 releaseReset() */
   const heldResets: (() => void)[] = [];
+  /** holdShell 时 checkShell 挂起,由测试决定成功还是失败 */
+  const shellChecks: Deferred<void>[] = [];
   let id = 0;
   const state = { enabled: true };
   const deps: EngineDeps = {
@@ -45,14 +47,21 @@ function env(opts: { holdReset?: boolean; shellError?: string } = {}) {
       if (!opts.holdReset) return Promise.resolve();
       return new Promise<void>((res) => heldResets.push(res));
     },
-    checkShell: () => (opts.shellError ? Promise.reject(new Error(opts.shellError)) : Promise.resolve()),
+    checkShell: () => {
+      if (opts.holdShell) {
+        const d = deferred<void>();
+        shellChecks.push(d);
+        return d.promise;
+      }
+      return opts.shellError ? Promise.reject(new Error(opts.shellError)) : Promise.resolve();
+    },
     hasProvider: () => true,
     enabled: () => state.enabled,
     newId: () => `id${++id}`,
     nonce: () => `nonce${++id}`,
   };
   const releaseReset = () => heldResets.shift()?.();
-  return { tasks, asks, execs, cancels, resets, releaseReset, state, engine: createAgentEngine(deps) };
+  return { tasks, asks, execs, cancels, resets, releaseReset, shellChecks, state, engine: createAgentEngine(deps) };
 }
 
 const next = (command: string, readonly = true) =>
@@ -87,6 +96,28 @@ const needsApproval: AgentStepResult =
   check(e.tasks.s.status === "ended", "shell 不支持时任务直接结束");
   check((e.tasks.s.endReason ?? "").includes("fish"), "结束原因要说明是哪个 shell");
   check(!(e.tasks.s.endReason ?? "").includes("AGENT_SHELL_UNSUPPORTED"), "错误码不给用户看");
+}
+
+// ---- 检查 shell 期间点了停止:探测结果回来后不能改写结束原因,也不能开始执行 (#40) ----
+{
+  const e = env({ holdShell: true });
+  void e.engine.start("s", "看看磁盘");
+  await tick();
+  e.engine.stop("s");
+  e.shellChecks[0].reject(new Error("AGENT_SHELL_UNSUPPORTED: 远端登录 shell 不是 POSIX 系"));
+  await tick();
+  check(e.tasks.s.endReason === "已按你的要求停止", "停止后探测失败,结束原因仍是用户停止");
+  check(e.asks.length === 0, "停止后不该去问 AI");
+}
+{
+  const e = env({ holdShell: true });
+  void e.engine.start("s", "看看磁盘");
+  await tick();
+  e.engine.stop("s");
+  e.shellChecks[0].resolve();
+  await tick();
+  check(e.tasks.s.endReason === "已按你的要求停止", "停止后探测通过,结束原因仍是用户停止");
+  check(e.asks.length === 0, "停止后探测通过也不该去问 AI");
 }
 
 // ---- 需批准:停下等用户,批准后以 approved=true 执行并继续 ----

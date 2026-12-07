@@ -25,7 +25,9 @@ const SHELL_META: &[&str] = &[">", "<", "|", ";", "&", "$(", "`", "\n", "\r", "#
 /// - `$`:变量展开,`${IFS}` 还会触发字段分割,把一个 token 拆成多个参数
 /// - `{` `}`:花括号展开,`{-delete,-print}` 展开成两个选项
 /// - `!`:历史展开 —— 命令是作为键盘输入注入交互式 shell 的,`!rm` 会被换成之前的命令
-const SHELL_REWRITE: &[char] = &['\'', '"', '\\', '$', '{', '}', '!'];
+/// - `(` `)`:zsh 的通配符限定符,`cat x(e:reboot:)` 展开文件名时会执行 reboot (#35);
+///   还有 zsh 的 `(a|b)` 交替与 bash 的子 shell
+const SHELL_REWRITE: &[char] = &['\'', '"', '\\', '$', '{', '}', '!', '(', ')'];
 
 /// 通配符字符。展开结果取决于远端目录里有哪些文件名 —— 攻击者若能在目录里放一个
 /// 名为 `-delete` 的文件,`find *` 或 `find . -de*` 展开后就带上了这个选项。
@@ -93,7 +95,7 @@ pub fn judge(command: &str) -> Verdict {
     }
 
     if cmd.contains(SHELL_REWRITE) {
-        return Verdict::NeedsApproval("含引号/转义/变量/花括号/历史展开等会改写参数的 shell 语法");
+        return Verdict::NeedsApproval("含引号/转义/变量/括号/花括号/历史展开等会改写参数的 shell 语法");
     }
     if cmd.split_whitespace().any(may_expand_to_option) {
         return Verdict::NeedsApproval("参数含通配符,展开后可能变成选项");
@@ -112,57 +114,24 @@ pub fn judge(command: &str) -> Verdict {
     }
 
     let args: Vec<&str> = parts.collect();
-    if args.iter().any(|a| touches_secret(a)) {
+    let exempt = match check_args(exe, &args) {
+        Ok(exempt) => exempt,
+        Err(reason) => return Verdict::NeedsApproval(reason),
+    };
+    let secret = args
+        .iter()
+        .enumerate()
+        .any(|(i, a)| !exempt.contains(&i) && touches_secret(a));
+    if secret {
         return Verdict::NeedsApproval("涉及密钥、凭据、环境变量或命令历史,输出会发给 AI 服务商");
     }
-    check_args(exe, &args)
+    Verdict::ReadOnly
 }
 
 /// 会让命令原文显示得与实际不符的字符。
 ///
 /// 只拦这些,不拦全部非 ASCII —— `ls /data/日志` 是完全正常的只读命令,
 /// 而本项目的用户群就在中文环境里。
-/// 参数是否指向敏感内容:密钥、凭据、环境变量、命令历史。
-///
-/// 自动执行的输出会原样发给 AI 服务商,所以读这些东西必须由用户点头 (#29)。
-/// 这是按名字的启发式判断,拦的是常见位置;任意配置文件里的明文密码它看不出来 ——
-/// 真正挡住外泄的是网络命令不进白名单,这里是减少密钥被送出去的机会。
-///
-/// 通配符能绕开按名字的检查(`.s*/id_rsa`、`server.k?y`),所以:通配符落在
-/// 隐藏文件名开头、扩展名部分或 `id_` 前缀上时同样视为敏感。
-fn touches_secret(token: &str) -> bool {
-    let lower = token.to_ascii_lowercase();
-    // `--名字=值` 只看值;其余选项形态照常按路径检查
-    let value = match lower.strip_prefix("--").and_then(|r| r.split_once('=')) {
-        Some((_, v)) => v,
-        None => lower.as_str(),
-    };
-    value.split('/').any(|comp| {
-        if comp.contains(GLOB) {
-            let ext_glob = comp.rfind('.').is_some_and(|dot| comp[dot..].contains(GLOB));
-            if comp.starts_with('.') || ext_glob || comp.starts_with("id_") {
-                return true;
-            }
-        }
-        SECRET_NAMES.contains(&comp)
-            || SECRET_PREFIXES.iter().any(|p| comp.starts_with(p))
-            || SECRET_SUFFIXES.iter().any(|x| comp.ends_with(x))
-            || SECRET_WORDS.iter().any(|w| comp.contains(w))
-    })
-}
-
-/// 整段路径分量等于这些名字时视为敏感
-const SECRET_NAMES: &[&str] = &[
-    ".ssh", ".gnupg", ".aws", ".kube", ".docker", "private",
-    "shadow", "gshadow", "sudoers", "environ",
-    ".env", ".netrc", ".pgpass", ".git-credentials", ".npmrc", ".pypirc",
-    // GitHub CLI 在没有系统钥匙串时把令牌明文存在 ~/.config/gh/hosts.yml
-    "hosts.yml", ".vault-token", "gcloud", ".azure",
-];
-const SECRET_PREFIXES: &[&str] = &["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".env."];
-const SECRET_SUFFIXES: &[&str] = &[".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", "_history"];
-const SECRET_WORDS: &[&str] = &["secret", "password", "credential"];
-
 pub(crate) fn is_deceptive(c: char) -> bool {
     matches!(c,
         '\u{202A}'..='\u{202E}'    // bidi 嵌入/覆盖
@@ -173,235 +142,969 @@ pub(crate) fn is_deceptive(c: char) -> bool {
     ) || c.is_control() // 含 \t:命令是当作键盘输入写进终端的,制表符会触发 Tab 补全
 }
 
-/// 参数里是否出现某个短选项。
-///
-/// Unix 短选项可以粘连:`tail -vf` 与 `tail -v -f` 等价。用精确相等判断会漏掉
-/// 粘连形式 —— `tail -vf` 被当成没有 -f,于是自动跑一条永不返回的命令。
-fn has_short(args: &[&str], flag: char) -> bool {
-    args.iter().any(|a| {
-        a.starts_with('-') && !a.starts_with("--") && a.chars().skip(1).any(|c| c == flag)
-    })
-}
+// ───────────────────────────── 敏感路径 ─────────────────────────────
 
-/// 参数里是否出现某个长选项,含 `--opt=value` 粘连形式与缩写形式。
+/// 参数是否指向敏感内容:密钥、凭据、环境变量、命令历史。
 ///
-/// GNU getopt_long 与 git 的 parse-options 都接受无歧义的长选项缩写:
-/// `sort --outp=x` 就是 `sort --output=x`。精确相等会漏掉缩写,所以只要
-/// 参数名是危险选项名的前缀(至少 `--` 加一个字母)就算命中 —— 偶尔误伤
-/// 一个恰好同前缀的无害选项,多问一次而已。
-fn has_long(args: &[&str], name: &str) -> bool {
-    args.iter().any(|a| {
-        let opt = a.split('=').next().unwrap_or(a);
-        opt.len() > 2 && opt.starts_with("--") && name.starts_with(opt)
-    })
-}
-
-/// 取 `-n <值>` 或 `-n<值>` 的数值,拿不到就 None
-fn n_value(args: &[&str]) -> Option<u32> {
-    for (i, a) in args.iter().enumerate() {
-        if *a == "-n" {
-            return args.get(i + 1)?.parse().ok();
+/// 自动执行的输出会原样发给 AI 服务商,所以读这些东西必须由用户点头 (#29)。
+/// 这是按名字的启发式判断,拦的是常见位置;任意配置文件里的明文密码它看不出来 ——
+/// 真正挡住外泄的是网络命令不进白名单,这里是减少密钥被送出去的机会。
+///
+/// 每个路径分量都当作通配符模式处理:只要它**有可能**匹配某个敏感名字就算敏感,
+/// 所以 `shado?`、`sha[d]ow`、`enviro*` 都绕不过去 (#38)。
+fn touches_secret(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    // `--名字=值` 只看值;其余选项形态照常按路径检查
+    let value = match lower.strip_prefix("--").and_then(|r| r.split_once('=')) {
+        Some((_, v)) => v,
+        None => lower.as_str(),
+    };
+    let comps: Vec<Glob> = value.split('/').map(Glob::parse).collect();
+    comps.iter().enumerate().any(|(k, g)| {
+        if g.toks.is_empty() || g.literal().is_some_and(|l| PUBLIC_NAMES.contains(&l.as_str())) {
+            return false;
         }
-        if let Some(rest) = a.strip_prefix("-n") {
-            if !rest.is_empty() && !rest.starts_with('-') {
-                return rest.parse().ok();
+        if SECRET_EXACT.iter().chain(SECRET_SUFFIXES).any(|p| g.may_match(p)) {
+            return true;
+        }
+        // 前缀 / 包含类模式与 `*` 求交太宽:`*.log` 理论上能匹配 `id_rsa.log`、
+        // `secret.log`,照这样 `ls /var/log/*.log` 也得拦。含 `*` 的分量只比
+        // 上面的确切名字与后缀
+        if !g.has_star() && SECRET_LOOSE.iter().any(|p| g.may_match(p)) {
+            return true;
+        }
+        // GitHub CLI 在没有系统钥匙串时把令牌明文存在 ~/.config/gh/hosts.yml;
+        // 别处的 hosts.yml(Ansible 清单)是普通文件
+        k > 0 && g.may_match("hosts.yml") && comps[k - 1].may_match("gh")
+    })
+}
+
+/// 路径分量可能等于这些名字时视为敏感
+const SECRET_EXACT: &[&str] = &[
+    ".ssh", ".gnupg", ".aws", ".kube", ".docker", "private", "secrets",
+    "shadow", "shadow-", "gshadow", "gshadow-", "sudoers", "opasswd", "environ",
+    ".env", ".netrc", ".pgpass", ".git-credentials", ".npmrc", ".pypirc",
+    ".vault-token", "gcloud", ".azure", ".my.cnf", "debian.cnf",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+];
+/// 后缀:私钥、证书库、shell 历史、`ssh_host_*_key` 这类主机私钥
+const SECRET_SUFFIXES: &[&str] = &[
+    "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*_history", "*_key",
+];
+/// 前缀 / 包含类,只对不含 `*` 的分量检查
+const SECRET_LOOSE: &[&str] = &[
+    "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", ".env.*",
+    "*secret*", "*password*", "*credential*",
+];
+/// 公开证书,虽然是 .pem 但不含私钥 (#39)
+const PUBLIC_NAMES: &[&str] = &["fullchain.pem", "cert.pem", "chain.pem"];
+
+#[derive(Clone, Debug)]
+enum Tok {
+    Lit(char),
+    Any,
+    Star,
+    Class(Vec<(char, char)>, bool),
+}
+
+/// shell 通配符模式(`*` `?` `[...]`),用来判断「这个分量能不能展开成某个敏感名字」
+struct Glob {
+    toks: Vec<Tok>,
+}
+
+impl Glob {
+    fn parse(s: &str) -> Glob {
+        let chars: Vec<char> = s.chars().collect();
+        let mut toks = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            match chars[i] {
+                '*' => toks.push(Tok::Star),
+                '?' => toks.push(Tok::Any),
+                '[' => {
+                    if let Some((tok, next)) = parse_class(&chars, i) {
+                        toks.push(tok);
+                        i = next;
+                        continue;
+                    }
+                    toks.push(Tok::Lit('['));
+                }
+                c => toks.push(Tok::Lit(c)),
             }
+            i += 1;
+        }
+        Glob { toks }
+    }
+
+    fn has_star(&self) -> bool {
+        self.toks.iter().any(|t| matches!(t, Tok::Star))
+    }
+
+    /// 不含通配符时返回原文
+    fn literal(&self) -> Option<String> {
+        self.toks
+            .iter()
+            .map(|t| match t {
+                Tok::Lit(c) => Some(*c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 两个模式能否匹配到同一个名字(交集非空)
+    fn may_match(&self, pattern: &str) -> bool {
+        let other = Glob::parse(pattern);
+        // 通配符开头的模式不匹配以 `.` 开头的名字(bash 与 zsh 的默认行为)
+        if pattern.starts_with('.') && !matches!(self.toks.first(), Some(Tok::Lit('.'))) {
+            return false;
+        }
+        let (a, b) = (&self.toks, &other.toks);
+        let mut memo = vec![None; (a.len() + 1) * (b.len() + 1)];
+        intersect(a, b, 0, 0, &mut memo)
+    }
+}
+
+fn parse_class(chars: &[char], start: usize) -> Option<(Tok, usize)> {
+    let mut i = start + 1;
+    let negated = matches!(chars.get(i), Some('!' | '^'));
+    if negated {
+        i += 1;
+    }
+    let mut ranges = Vec::new();
+    let mut first = true;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == ']' && !first {
+            return Some((Tok::Class(ranges, negated), i + 1));
+        }
+        first = false;
+        if chars.get(i + 1) == Some(&'-') && chars.get(i + 2).is_some_and(|&e| e != ']') {
+            ranges.push((c, chars[i + 2]));
+            i += 3;
+        } else {
+            ranges.push((c, c));
+            i += 1;
         }
     }
     None
 }
 
-/// 白名单命令里仍可能藏着写操作(sort -o)、执行(find -exec)或挂起(tail -f)
-/// journalctl 会改动日志存储的维护选项(清理、轮转、落盘、密钥、目录)
-const JOURNALCTL_MAINTENANCE: &[&str] = &[
-    "--vacuum-size", "--vacuum-files", "--vacuum-time",
-    "--rotate", "--flush", "--sync",
-    "--relinquish-var", "--smart-relinquish-var",
-    "--setup-keys", "--update-catalog",
-];
+fn intersect(a: &[Tok], b: &[Tok], i: usize, j: usize, memo: &mut Vec<Option<bool>>) -> bool {
+    let key = i * (b.len() + 1) + j;
+    if let Some(v) = memo[key] {
+        return v;
+    }
+    let r = if matches!(a.get(i), Some(Tok::Star)) {
+        intersect(a, b, i + 1, j, memo) || (j < b.len() && intersect(a, b, i, j + 1, memo))
+    } else if matches!(b.get(j), Some(Tok::Star)) {
+        intersect(a, b, i, j + 1, memo) || (i < a.len() && intersect(a, b, i + 1, j, memo))
+    } else if i == a.len() || j == b.len() {
+        i == a.len() && j == b.len()
+    } else {
+        same_char_possible(&a[i], &b[j]) && intersect(a, b, i + 1, j + 1, memo)
+    };
+    memo[key] = Some(r);
+    r
+}
 
-fn check_args(exe: &str, args: &[&str]) -> Verdict {
-    match exe {
-        "find" => {
-            // -fprint0 / -ok / -okdir 都是真实原语:前者写文件,后两者是交互式 -exec
-            for bad in [
-                "-exec", "-execdir", "-ok", "-okdir", "-delete",
-                "-fls", "-fprint", "-fprint0", "-fprintf",
-            ] {
-                if args.contains(&bad) {
-                    return Verdict::NeedsApproval("find 带有会执行、删除或写文件的参数");
-                }
-            }
-            Verdict::ReadOnly
+fn same_char_possible(x: &Tok, y: &Tok) -> bool {
+    let in_class = |c: char, ranges: &[(char, char)], neg: bool| {
+        ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi) != neg
+    };
+    match (x, y) {
+        (Tok::Lit(p), Tok::Lit(q)) => p == q,
+        (Tok::Lit(c), Tok::Class(r, n)) | (Tok::Class(r, n), Tok::Lit(c)) => in_class(*c, r, *n),
+        _ => true, // `?` 对任何字符、两个字符类之间:按可能相交算
+    }
+}
+
+// ───────────────────────────── 选项白名单 ─────────────────────────────
+//
+// 每个白名单命令只认这里列出的选项,其余一律需批准 (#42)。黑名单拦不完:
+// rpm --pipe、systemctl -H、file -C 这些都是「只读命令」里的执行 / 外联 / 写文件通道。
+//
+// 长选项只认全名。GNU getopt_long 与 git 都接受无歧义缩写,而缩写会让一个没列出的
+// 危险选项冒充成列出的(`--cursor` 是 `--cursor-file` 的前缀)。AI 写全名就好。
+
+/// 一个命令的选项表
+#[derive(Clone, Copy)]
+struct Spec {
+    /// 不带值的短选项,可粘连:`-la`
+    short: &'static str,
+    /// 带值的短选项:值可粘连(`-n5`)或取下一个参数(`-n 5`)
+    short_val: &'static str,
+    /// 值可选、只能粘连的短选项:`date -Iseconds`、`git status -uno`
+    short_opt: &'static str,
+    /// 不带值的长选项(不含 `--`)
+    long: &'static [&'static str],
+    /// 带值的长选项:`--x=v` 或 `--x v`
+    long_val: &'static [&'static str],
+    /// 值可选的长选项:只能 `--x` 或 `--x=v`
+    long_opt: &'static [&'static str],
+    /// 是否接受 `-5` 这类纯数字选项(`head -20`、`git log -3`)
+    numeric: bool,
+    /// 位置参数上限
+    max_pos: usize,
+}
+
+const ANY: usize = usize::MAX;
+const BLANK: Spec = Spec {
+    short: "",
+    short_val: "",
+    short_opt: "",
+    long: &[],
+    long_val: &[],
+    long_opt: &[],
+    numeric: false,
+    max_pos: ANY,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Name<'a> {
+    Short(char),
+    Long(&'a str),
+    Num,
+}
+
+struct Opt<'a> {
+    name: Name<'a>,
+    value: Option<&'a str>,
+    /// 值所在参数的下标(粘连时就是选项本身)
+    at: usize,
+}
+
+struct Parsed<'a> {
+    opts: Vec<Opt<'a>>,
+    /// (下标, 参数)
+    pos: Vec<(usize, &'a str)>,
+}
+
+impl Parsed<'_> {
+    fn has(&self, name: Name) -> bool {
+        self.opts.iter().any(|o| o.name == name)
+    }
+    fn value(&self, name: Name) -> Option<&str> {
+        self.opts.iter().rev().find(|o| o.name == name).and_then(|o| o.value)
+    }
+}
+
+const UNLISTED: &str = "含未列入只读白名单的选项(长选项须写全名)";
+const MISSING_VALUE: &str = "选项缺少值";
+const TOO_MANY: &str = "参数超出只读用法";
+
+fn parse<'a>(spec: &Spec, args: &[&'a str]) -> Result<Parsed<'a>, &'static str> {
+    let mut p = Parsed { opts: Vec::new(), pos: Vec::new() };
+    let mut i = 0;
+    let mut ended = false;
+    while i < args.len() {
+        let a = args[i];
+        let at = i;
+        i += 1;
+        if ended || a == "-" || !a.starts_with('-') {
+            p.pos.push((at, a));
+            continue;
         }
-        // -F 是 follow with retry,和 -f 一样不会结束
-        "tail" | "head" | "journalctl" => {
-            if has_short(args, 'f') || has_short(args, 'F') || has_long(args, "--follow") {
-                return Verdict::NeedsApproval("跟随模式不会自行结束");
+        if a == "--" {
+            ended = true;
+            continue;
+        }
+        if let Some(body) = a.strip_prefix("--") {
+            let (name, attached) = match body.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (body, None),
+            };
+            let name_tok = Name::Long(name);
+            if spec.long.contains(&name) {
+                if attached.is_some() {
+                    return Err(UNLISTED);
+                }
+                p.opts.push(Opt { name: name_tok, value: None, at });
+            } else if spec.long_val.contains(&name) {
+                let (value, vat) = match attached {
+                    Some(v) => (v, at),
+                    None => {
+                        let v = *args.get(i).ok_or(MISSING_VALUE)?;
+                        i += 1;
+                        (v, at + 1)
+                    }
+                };
+                p.opts.push(Opt { name: name_tok, value: Some(value), at: vat });
+            } else if spec.long_opt.contains(&name) {
+                p.opts.push(Opt { name: name_tok, value: attached, at });
+            } else {
+                return Err(UNLISTED);
             }
-            if exe == "journalctl" && JOURNALCTL_MAINTENANCE.iter().any(|o| has_long(args, o)) {
-                return Verdict::NeedsApproval("journalctl 的清理/轮转/落盘等维护操作会改动日志");
+            continue;
+        }
+        let body = &a[1..];
+        if spec.numeric && body.chars().all(|c| c.is_ascii_digit()) {
+            p.opts.push(Opt { name: Name::Num, value: Some(body), at });
+            continue;
+        }
+        for (j, c) in body.char_indices() {
+            let rest = &body[j + c.len_utf8()..];
+            if spec.short.contains(c) {
+                p.opts.push(Opt { name: Name::Short(c), value: None, at });
+            } else if spec.short_opt.contains(c) {
+                let value = (!rest.is_empty()).then_some(rest);
+                p.opts.push(Opt { name: Name::Short(c), value, at });
+                break;
+            } else if spec.short_val.contains(c) {
+                let (value, vat) = if rest.is_empty() {
+                    let v = *args.get(i).ok_or(MISSING_VALUE)?;
+                    i += 1;
+                    (v, at + 1)
+                } else {
+                    (rest, at)
+                };
+                p.opts.push(Opt { name: Name::Short(c), value: Some(value), at: vat });
+                break;
+            } else {
+                return Err(UNLISTED);
             }
-            // --cursor-file 会把游标写进指定文件。不能直接用 has_long:`--cursor` 本身是
-            // 另一个只读选项,按缩写规则会被当成 --cursor-file 的前缀
-            let cursor_file = args.iter().any(|a| {
-                let opt = a.split('=').next().unwrap_or(a);
-                opt.starts_with("--cursor-") && "--cursor-file".starts_with(opt)
-            });
-            if exe == "journalctl" && cursor_file {
-                return Verdict::NeedsApproval("journalctl --cursor-file 会写文件");
+        }
+    }
+    if p.pos.len() > spec.max_pos {
+        return Err(TOO_MANY);
+    }
+    Ok(p)
+}
+
+const LS: Spec = Spec {
+    short: "aAbBcCdDfFgGhHiklLmnNopqQrRsStuUvxXZ1",
+    short_val: "ITw",
+    long: &[
+        "all", "almost-all", "escape", "ignore-backups", "directory", "dired", "file-type",
+        "full-time", "group-directories-first", "no-group", "human-readable", "si", "inode",
+        "dereference", "dereference-command-line", "dereference-command-line-symlink-to-dir",
+        "numeric-uid-gid", "literal", "hide-control-chars", "show-control-chars", "quote-name",
+        "recursive", "reverse", "size", "context", "author", "zero",
+    ],
+    long_val: &[
+        "block-size", "format", "hide", "ignore", "indicator-style", "quoting-style", "sort",
+        "time", "time-style", "tabsize", "width",
+    ],
+    long_opt: &["color", "colour", "classify", "hyperlink"],
+    ..BLANK
+};
+const CAT: Spec = Spec {
+    short: "AbeEnstTuv",
+    long: &[
+        "show-all", "number-nonblank", "number", "squeeze-blank", "show-ends", "show-tabs",
+        "show-nonprinting",
+    ],
+    ..BLANK
+};
+/// head 与 tail 共用;没有 -f/-F/--follow/--pid/--retry,跟随模式不会自行结束
+const HEAD_TAIL: Spec = Spec {
+    short: "qvz",
+    short_val: "nc",
+    long: &["quiet", "silent", "verbose", "zero-terminated"],
+    long_val: &["lines", "bytes"],
+    numeric: true,
+    ..BLANK
+};
+const STAT: Spec = Spec {
+    short: "LftZ",
+    short_val: "c",
+    long: &["dereference", "file-system", "terse"],
+    long_val: &["format", "printf"],
+    ..BLANK
+};
+/// 没有 -C/--compile(写 magic 编译文件)、-m(加载任意 magic)、-z(调用解压程序)、
+/// -p(改回访问时间)
+const FILE: Spec = Spec {
+    short: "bhikLNnrsS0E",
+    long: &[
+        "brief", "mime", "mime-type", "mime-encoding", "dereference", "no-dereference",
+        "keep-going", "no-pad", "no-buffer", "print0", "special-files",
+    ],
+    ..BLANK
+};
+const WC: Spec = Spec {
+    short: "lwcmL",
+    long: &["lines", "words", "bytes", "chars", "max-line-length"],
+    long_val: &["total"],
+    ..BLANK
+};
+const READLINK: Spec = Spec {
+    short: "efmnqsvz",
+    long: &[
+        "canonicalize", "canonicalize-existing", "canonicalize-missing", "no-newline", "quiet",
+        "silent", "verbose", "zero",
+    ],
+    ..BLANK
+};
+const REALPATH: Spec = Spec {
+    short: "eLmPqsz",
+    long: &[
+        "canonicalize-existing", "canonicalize-missing", "logical", "physical", "quiet", "strip",
+        "no-symlinks", "zero",
+    ],
+    long_val: &["relative-to", "relative-base"],
+    ..BLANK
+};
+/// 没有 -f/--file(从文件读模式,能把那个文件的内容带进输出)
+const GREP: Spec = Spec {
+    short: "EFGPivwxyclLoqsbHhnTZzrRIUa",
+    short_val: "eABCmdD",
+    long: &[
+        "extended-regexp", "fixed-strings", "basic-regexp", "perl-regexp", "ignore-case",
+        "no-ignore-case", "invert-match", "word-regexp", "line-regexp", "count",
+        "files-with-matches", "files-without-match", "only-matching", "quiet", "silent",
+        "no-messages", "byte-offset", "with-filename", "no-filename", "line-number",
+        "initial-tab", "null", "null-data", "recursive", "dereference-recursive", "text",
+        "line-buffered",
+    ],
+    long_val: &[
+        "regexp", "max-count", "after-context", "before-context", "context", "include",
+        "exclude", "exclude-dir", "label", "binary-files", "devices", "directories",
+    ],
+    long_opt: &["color", "colour"],
+    numeric: true,
+    ..BLANK
+};
+const WHICH: Spec = Spec { short: "as", ..BLANK };
+const WHEREIS: Spec = Spec { short: "bmsul", ..BLANK };
+const PWD: Spec = Spec { short: "LP", max_pos: 0, ..BLANK };
+const WHOAMI: Spec = Spec { max_pos: 0, ..BLANK };
+const ID: Spec = Spec {
+    short: "ugGnrzaZ",
+    long: &["user", "group", "groups", "name", "real", "zero", "context"],
+    max_pos: 1,
+    ..BLANK
+};
+/// 带名字是改主机名;没有 -F/--file(从文件设置)、-b(设置默认名)
+const HOSTNAME: Spec = Spec {
+    short: "AadfIisy",
+    long: &[
+        "all-fqdns", "alias", "domain", "fqdn", "long", "all-ip-addresses", "ip-address", "short",
+    ],
+    max_pos: 0,
+    ..BLANK
+};
+const UNAME: Spec = Spec {
+    short: "asnrvmpio",
+    long: &[
+        "all", "kernel-name", "nodename", "kernel-release", "kernel-version", "machine",
+        "processor", "hardware-platform", "operating-system",
+    ],
+    max_pos: 0,
+    ..BLANK
+};
+const UPTIME: Spec = Spec { short: "ps", long: &["pretty", "since"], max_pos: 0, ..BLANK };
+/// date -s/--set 与 `MMDDhhmm` 位置参数会改系统时钟;-f/--file 读文件逐行换算
+const DATE: Spec = Spec {
+    short: "uR",
+    short_val: "dr",
+    short_opt: "I",
+    long: &["utc", "universal", "rfc-email", "debug"],
+    long_val: &["date", "reference", "rfc-3339"],
+    long_opt: &["iso-8601"],
+    max_pos: 1,
+    ..BLANK
+};
+/// 必须带 -b 与 -n,检查在 check_args 里
+const TOP: Spec = Spec { short: "bcHiS1", short_val: "dnopuU", max_pos: 0, ..BLANK };
+const PGREP: Spec = Spec {
+    short: "acfilnovwx",
+    short_val: "dgGPstuU",
+    long: &[
+        "count", "full", "list-name", "list-full", "exact", "newest", "oldest", "inverse",
+        "ignore-case", "lightweight",
+    ],
+    long_val: &["delimiter", "pgroup", "group", "parent", "session", "terminal", "euid", "uid"],
+    ..BLANK
+};
+/// 没有 --sync(会先把所有文件系统落盘)
+const DF: Spec = Spec {
+    short: "ahHiklPT",
+    short_val: "tBx",
+    long: &[
+        "all", "human-readable", "si", "inodes", "local", "portability", "print-type", "total",
+        "no-sync",
+    ],
+    long_val: &["type", "exclude-type", "block-size"],
+    long_opt: &["output"],
+    ..BLANK
+};
+const DU: Spec = Spec {
+    short: "0abcDhHkLlmPSsx",
+    short_val: "dBt",
+    long: &[
+        "null", "all", "apparent-size", "bytes", "total", "dereference-args", "human-readable",
+        "inodes", "dereference", "count-links", "no-dereference", "separate-dirs", "si",
+        "summarize", "one-file-system",
+    ],
+    long_val: &["max-depth", "block-size", "threshold", "exclude", "time-style"],
+    long_opt: &["time"],
+    ..BLANK
+};
+const LSBLK: Spec = Spec {
+    short: "abdDfJlmnpOrsStzAT",
+    short_val: "oexI",
+    long: &[
+        "all", "bytes", "nodeps", "discard", "fs", "json", "list", "perms", "noheadings",
+        "paths", "output-all", "raw", "scsi", "topology", "tree", "pairs",
+    ],
+    long_val: &["output", "exclude", "include", "sort"],
+    ..BLANK
+};
+/// 只认不带值的 -a(全部接口)等与一个接口名;再多就是 up/down/addr 配置
+const IFCONFIG: Spec = Spec { short: "asv", max_pos: 1, ..BLANK };
+/// 没有 -c/--continuous(Linux 持续输出)与 -w(BSD 按间隔持续输出)
+const NETSTAT: Spec = Spec {
+    short: "46aeFCgilMnNoprstuvWx",
+    long: &[
+        "tcp", "udp", "udplite", "unix", "listening", "all", "numeric", "numeric-hosts",
+        "numeric-ports", "numeric-users", "programs", "extend", "timers", "route", "groups",
+        "statistics", "interfaces", "verbose", "wide", "symbolic", "masquerade", "inet", "inet6",
+    ],
+    max_pos: 0,
+    ..BLANK
+};
+/// 没有 -K/--kill(强杀连接)、-E/--events(持续输出)、-D/--diag(写文件)、
+/// -N/--net(切网络命名空间)、-F/--filter(读文件)
+const SS: Spec = Spec {
+    short: "046abdeHilmMnOoprsStTuwxZz",
+    short_val: "fA",
+    long: &[
+        "numeric", "resolve", "all", "listening", "options", "extended", "memory", "processes",
+        "threads", "info", "tos", "cgroup", "summary", "no-header", "oneline", "ipv4", "ipv6",
+        "packet", "tcp", "udp", "dccp", "raw", "unix", "sctp", "mptcp", "context", "contexts",
+        "bpf",
+    ],
+    long_val: &["family", "query", "socket"],
+    ..BLANK
+};
+const MOUNT: Spec = Spec { short: "l", short_val: "t", max_pos: 0, ..BLANK };
+/// 没有 -H/--host(经 SSH 连别的机器)、-M/--machine(进容器)
+const SYSTEMCTL: Spec = Spec {
+    short: "alq",
+    short_val: "tpPn",
+    long: &[
+        "no-pager", "all", "full", "failed", "value", "plain", "no-legend", "user", "system",
+        "quiet", "recursive", "reverse", "show-types",
+    ],
+    long_val: &["type", "state", "property", "lines", "output"],
+    ..BLANK
+};
+const SYSTEMCTL_SUBCOMMANDS: &[&str] = &[
+    "status", "is-active", "is-enabled", "is-failed", "list-units", "list-unit-files",
+    "list-timers", "show",
+];
+/// 没有 -f/--follow、--cursor-file(写文件)、-M(进容器)以及清理/轮转/落盘等维护选项
+const JOURNALCTL: Spec = Spec {
+    short: "aeklmNqrx",
+    short_val: "uUnpStoDgF",
+    short_opt: "b",
+    long: &[
+        "no-pager", "all", "full", "no-full", "reverse", "quiet", "catalog", "pager-end", "merge",
+        "dmesg", "utc", "no-hostname", "list-boots", "disk-usage", "system", "user", "header",
+        "fields",
+    ],
+    long_val: &[
+        "unit", "user-unit", "since", "until", "priority", "identifier", "output", "grep",
+        "cursor", "after-cursor", "directory", "file", "output-fields", "facility", "field",
+        "lines",
+    ],
+    long_opt: &["boot"],
+    numeric: true, // `-b -1`:上一次启动
+    ..BLANK
+};
+/// git log / show / diff 共用。没有 --output(写文件)、--ext-diff / --textconv
+/// (调用配置里的外部程序)、--show-signature(调用 gpg)
+const GIT_HISTORY: Spec = Spec {
+    short: "pusRwbaz",
+    short_val: "nSGU",
+    long: &[
+        "oneline", "shortstat", "numstat", "name-only", "name-status", "graph", "all", "reverse",
+        "no-merges", "merges", "first-parent", "abbrev-commit", "no-abbrev-commit", "patch",
+        "no-patch", "no-color", "relative-date", "cached", "staged", "raw", "summary",
+        "full-index", "binary", "check", "ignore-all-space", "ignore-space-change",
+        "ignore-blank-lines", "minimal", "patience", "histogram", "no-renames", "follow",
+        "date-order", "topo-order", "author-date-order", "left-right", "cherry-pick", "boundary",
+        "full-history", "simplify-merges", "source", "use-mailmap", "compact-summary",
+    ],
+    long_val: &[
+        "max-count", "skip", "since", "until", "after", "before", "author", "committer", "grep",
+        "date", "format", "diff-filter",
+    ],
+    long_opt: &[
+        "decorate", "pretty", "color", "word-diff", "stat", "unified", "abbrev", "find-renames",
+        "dirstat", "branches", "tags", "remotes",
+    ],
+    numeric: true,
+    ..BLANK
+};
+const GIT_STATUS: Spec = Spec {
+    short: "sbvz",
+    short_opt: "u",
+    long: &[
+        "short", "branch", "long", "show-stash", "ahead-behind", "no-ahead-behind", "renames",
+        "no-renames", "verbose",
+    ],
+    long_opt: &["porcelain", "untracked-files", "ignored", "ignore-submodules"],
+    ..BLANK
+};
+/// 没有 -o/--output(写文件)、--compress-program(运行程序)、-T(往任意目录写临时文件)
+const SORT: Spec = Spec {
+    short: "bcCdfghiMmnRrsuVz",
+    short_val: "kSt",
+    long: &[
+        "ignore-leading-blanks", "dictionary-order", "ignore-case", "general-numeric-sort",
+        "ignore-nonprinting", "month-sort", "human-numeric-sort", "numeric-sort", "random-sort",
+        "reverse", "version-sort", "merge", "stable", "unique", "zero-terminated",
+    ],
+    long_val: &["key", "field-separator", "buffer-size", "parallel", "sort"],
+    long_opt: &["check"],
+    ..BLANK
+};
+/// 第二个位置参数是输出文件
+const UNIQ: Spec = Spec {
+    short: "cdDiuz",
+    short_val: "fsw",
+    long: &["count", "repeated", "unique", "ignore-case", "zero-terminated"],
+    long_val: &["skip-fields", "skip-chars", "check-chars"],
+    long_opt: &["all-repeated", "group"],
+    max_pos: 1,
+    ..BLANK
+};
+const DIFF: Spec = Spec {
+    short: "abBdEiNpqrsStTuwy",
+    short_val: "CIUWx",
+    long: &[
+        "brief", "report-identical-files", "side-by-side", "ignore-case", "ignore-all-space",
+        "ignore-space-change", "ignore-blank-lines", "ignore-tab-expansion",
+        "ignore-trailing-space", "text", "recursive", "new-file", "strip-trailing-cr",
+        "expand-tabs", "initial-tab", "show-c-function", "suppress-common-lines", "minimal",
+        "speed-large-files", "left-column",
+    ],
+    long_val: &[
+        "exclude", "ignore-matching-lines", "width", "label", "show-function-line", "tabsize",
+    ],
+    long_opt: &["unified", "context", "color"],
+    max_pos: 2,
+    ..BLANK
+};
+const CHECKSUM: Spec = Spec {
+    short: "bctwz",
+    long: &[
+        "binary", "check", "tag", "text", "quiet", "status", "strict", "warn", "zero",
+        "ignore-missing",
+    ],
+    ..BLANK
+};
+
+fn spec_of(exe: &str) -> Option<&'static Spec> {
+    Some(match exe {
+        "ls" => &LS,
+        "cat" => &CAT,
+        "head" | "tail" => &HEAD_TAIL,
+        "stat" => &STAT,
+        "file" => &FILE,
+        "wc" => &WC,
+        "readlink" => &READLINK,
+        "realpath" => &REALPATH,
+        "grep" | "egrep" | "fgrep" => &GREP,
+        "which" => &WHICH,
+        "whereis" => &WHEREIS,
+        "pwd" => &PWD,
+        "whoami" => &WHOAMI,
+        "id" => &ID,
+        "hostname" => &HOSTNAME,
+        "uname" => &UNAME,
+        "uptime" => &UPTIME,
+        "date" => &DATE,
+        "top" => &TOP,
+        "pgrep" => &PGREP,
+        "df" => &DF,
+        "du" => &DU,
+        "lsblk" => &LSBLK,
+        "mount" => &MOUNT,
+        "ifconfig" => &IFCONFIG,
+        "netstat" => &NETSTAT,
+        "ss" => &SS,
+        "systemctl" => &SYSTEMCTL,
+        "journalctl" => &JOURNALCTL,
+        "sort" => &SORT,
+        "uniq" => &UNIQ,
+        "diff" => &DIFF,
+        "sha256sum" | "md5sum" => &CHECKSUM,
+        _ => return None,
+    })
+}
+
+/// 检查白名单命令的参数。通过时返回不做敏感名检查的参数下标(grep 的匹配模式:
+/// `grep -i passwordauthentication` 搜的是文本,不是去读名为 password 的文件)
+fn check_args(exe: &str, args: &[&str]) -> Result<Vec<usize>, &'static str> {
+    match exe {
+        "echo" => return Ok(Vec::new()),
+        "find" => return check_find(args).map(|_| Vec::new()),
+        "ps" => return check_ps(args).map(|_| Vec::new()),
+        "ip" => return check_ip(args).map(|_| Vec::new()),
+        "dpkg" | "rpm" | "apt" => return check_package(exe, args).map(|_| Vec::new()),
+        "git" => return check_git(args).map(|_| Vec::new()),
+        _ => {}
+    }
+    let spec = spec_of(exe).ok_or("不在只读白名单内")?;
+    let p = parse(spec, args)?;
+    match exe {
+        "grep" | "egrep" | "fgrep" => check_grep(&p),
+        // 行数 / 字节数只能是数字(可带正负号与 K/M 后缀):`-nf` 不能被读成别的东西
+        "head" | "tail" => {
+            let count = |v: &str| {
+                let v = v.strip_prefix(['+', '-']).unwrap_or(v);
+                let digits = v.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+                !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+            };
+            if p.opts.iter().any(|o| o.name != Name::Num && !o.value.map_or(true, count)) {
+                return Err("head/tail 的行数或字节数不是数字");
             }
-            Verdict::ReadOnly
+            Ok(Vec::new())
         }
         "top" => {
-            if !has_short(args, 'b') {
-                return Verdict::NeedsApproval("top 需 -b 批处理模式");
+            if !p.has(Name::Short('b')) {
+                return Err("top 需 -b 批处理模式");
             }
             // -n 的值必须是正整数:-n 0 的行为依实现而定,不赌
-            match n_value(args) {
-                Some(n) if n >= 1 => Verdict::ReadOnly,
-                _ => Verdict::NeedsApproval("top 需 -n 指定正整数轮数才会自行结束"),
+            match p.value(Name::Short('n')).and_then(|n| n.parse::<u32>().ok()) {
+                Some(n) if n >= 1 => Ok(Vec::new()),
+                _ => Err("top 需 -n 指定正整数轮数才会自行结束"),
             }
         }
-        // date -s / --set 会改系统时钟
+        // 只认 `+格式`;`date 0101` 这类时间参数会设置时钟
         "date" => {
-            if has_short(args, 's') || has_long(args, "--set") {
-                return Verdict::NeedsApproval("date 带 -s/--set 会修改系统时钟");
+            if p.pos.iter().any(|(_, a)| !a.starts_with('+')) {
+                return Err("date 带时间参数会修改系统时钟");
             }
-            // GNU / BSD date 的 `[MMDDhhmm[[CC]YY][.ss]]` 位置参数同样会设置时钟
-            if args.iter().any(|a| !a.is_empty() && a.chars().all(|c| c.is_ascii_digit() || c == '.')) {
-                return Verdict::NeedsApproval("date 带时间参数会修改系统时钟");
-            }
-            Verdict::ReadOnly
+            Ok(Vec::new())
         }
-        // sort -o / --output 把结果写进任意文件
-        "sort" => {
-            if has_short(args, 'o') || has_long(args, "--output") {
-                return Verdict::NeedsApproval("sort 带 -o/--output 会写文件");
-            }
-            if has_long(args, "--compress-program") {
-                return Verdict::NeedsApproval("sort --compress-program 会运行指定的程序");
-            }
-            Verdict::ReadOnly
-        }
-        // uniq 的第二个位置参数就是输出文件
-        "uniq" => {
-            if args.iter().filter(|a| !a.starts_with('-')).count() > 1 {
-                return Verdict::NeedsApproval("uniq 的第二个位置参数是输出文件");
-            }
-            Verdict::ReadOnly
-        }
-        // hostname 带名字是改主机名;-F/--file 从文件读取再设置,同样是写操作,
-        // 而且 -Ffile 粘连写法整个 token 以 - 开头,躲得过下面那条位置参数检查
-        "hostname" => {
-            if has_short(args, 'F') || has_long(args, "--file") {
-                return Verdict::NeedsApproval("hostname -F/--file 会修改主机名");
-            }
-            if args.iter().any(|a| !a.starts_with('-')) {
-                return Verdict::NeedsApproval("带参数的 hostname 会修改主机名");
-            }
-            Verdict::ReadOnly
-        }
-        // ip 能改网络;-b/-batch 还是个命令执行通道(从输入流读 ip 命令逐条执行,
-        // 没有输入时挂起)。动词只看对象紧后那一位,不扫全表 ——
-        // `ip addr add ... label list` 的 label 值可以是任意字符串,扫全表会被骗。
-        "ip" => {
-            if args.iter().any(|a| a.starts_with("-b")) {
-                return Verdict::NeedsApproval("ip -b/-batch 会从输入流执行任意 ip 命令");
-            }
-            // iproute2 的对象名是前缀匹配:ip mo / ip mon / ip moni 都等价于
-            // ip monitor,精确相等拦不住。monitor 持续监听 netlink 事件,永不返回。
-            if args.first().is_some_and(|a| !a.is_empty() && "monitor".starts_with(a)) {
-                return Verdict::NeedsApproval("ip monitor 持续监听,不会自行结束");
-            }
-            match args.get(1) {
-                None => Verdict::ReadOnly, // `ip` / `ip addr`:省略动词时隐含 show
-                Some(&("show" | "list" | "lst" | "sh")) => Verdict::ReadOnly,
-                _ => Verdict::NeedsApproval("ip 只放行 <对象> show/list 查询"),
-            }
-        }
-        // ifconfig 无参数或只给接口名是查询,再多就可能是 up/down/addr 配置
-        "ifconfig" => {
-            if args.len() <= 1 {
-                Verdict::ReadOnly
-            } else {
-                Verdict::NeedsApproval("带配置参数的 ifconfig 会改网络状态")
-            }
-        }
-        // netstat -c(Linux)与 -w <秒>(BSD/macOS)都会持续输出,永不返回。
-        // 注意 -w 会误伤 Linux net-tools 的 --raw 简写(显示 raw socket,只读),
-        // 接受这个误拦 —— 多问一次比挂到 30 秒超时强。
-        "netstat" => {
-            if has_short(args, 'c') || has_long(args, "--continuous") {
-                return Verdict::NeedsApproval("netstat -c 会持续输出,不会自行结束");
-            }
-            if has_short(args, 'w') {
-                return Verdict::NeedsApproval("netstat -w 按间隔持续输出(BSD/macOS)");
-            }
-            Verdict::ReadOnly
-        }
-        // ss -K 会强杀连接;-E 持续显示 socket 事件,永不返回
-        "ss" => {
-            if has_short(args, 'K') || has_long(args, "--kill") {
-                return Verdict::NeedsApproval("ss -K 会强杀连接");
-            }
-            if has_short(args, 'E') || has_long(args, "--events") {
-                return Verdict::NeedsApproval("ss -E 会持续输出,不会自行结束");
-            }
-            Verdict::ReadOnly
-        }
-        // 包管理只放行查询子命令 —— dpkg -i / rpm -U / apt install 都是写操作
-        "ps" => {
-            // BSD 风格的 e 修饰符(`ps auxe`)与 macOS 的 -E 会把每个进程的环境变量一起打出来。
-            // BSD 风格的选项组只出现在开头、不带 `-`;之后不带 `-` 的是选项值(`-o pid,etime`),
-            // 里面的字母 e 不是修饰符
-            let bsd_e = args
-                .iter()
-                .take_while(|a| !a.starts_with('-'))
-                .any(|a| a.contains('e'));
-            if bsd_e || has_short(args, 'E') {
-                return Verdict::NeedsApproval("ps 的 e / -E 会显示进程的环境变量");
-            }
-            Verdict::ReadOnly
-        }
-        "dpkg" => match args.first() {
-            Some(&"-l") => Verdict::ReadOnly,
-            _ => Verdict::NeedsApproval("dpkg 只放行 -l 查询"),
+        "systemctl" => match p.pos.first() {
+            None => Ok(Vec::new()), // `systemctl --failed` 等于 list-units
+            Some((_, sub)) if SYSTEMCTL_SUBCOMMANDS.contains(sub) => Ok(Vec::new()),
+            _ => Err("systemctl 子命令不是只读的"),
         },
-        "rpm" => match args.first() {
-            Some(&"-qa") => Verdict::ReadOnly,
-            _ => Verdict::NeedsApproval("rpm 只放行 -qa 查询"),
-        },
-        "apt" => match args.first() {
-            Some(&"list") => Verdict::ReadOnly,
-            _ => Verdict::NeedsApproval("apt 只放行 list 子命令"),
-        },
-        "systemctl" => match args.first() {
-            Some(&("status" | "is-active" | "is-enabled" | "list-units" | "show")) => {
-                Verdict::ReadOnly
-            }
-            _ => Verdict::NeedsApproval("systemctl 子命令不是只读的"),
-        },
-        "git" => {
-            // --output= 能把 diff 写进任意文件
-            if has_long(args, "--output") {
-                return Verdict::NeedsApproval("git --output 会写文件");
-            }
-            // branch 不只是列出,git branch <name> 会建分支,-d 会删
-            match args.first() {
-                Some(&("status" | "log" | "diff" | "show")) => Verdict::ReadOnly,
-                _ => Verdict::NeedsApproval("git 子命令不是只读的"),
-            }
-        }
-        "mount" => {
-            if args.is_empty() {
-                Verdict::ReadOnly
-            } else {
-                Verdict::NeedsApproval("带参数的 mount 会挂载文件系统")
-            }
-        }
-        _ => Verdict::ReadOnly,
+        _ => Ok(Vec::new()),
     }
+}
+
+fn check_grep(p: &Parsed) -> Result<Vec<usize>, &'static str> {
+    let mut exempt: Vec<usize> = p
+        .opts
+        .iter()
+        .filter(|o| matches!(o.name, Name::Short('e') | Name::Long("regexp")))
+        .map(|o| o.at)
+        .collect();
+    let mut paths = p.pos.as_slice();
+    if exempt.is_empty() {
+        if let Some(((at, _), rest)) = paths.split_first() {
+            exempt.push(*at);
+            paths = rest;
+        }
+    }
+    let recursive = p.opts.iter().any(|o| match o.name {
+        Name::Short('r' | 'R') | Name::Long("recursive" | "dereference-recursive") => true,
+        Name::Short('d') | Name::Long("directories") => o.value == Some("recurse"),
+        _ => false,
+    });
+    if recursive && paths.iter().any(|(_, path)| broad_root(path)) {
+        return Err("递归搜索整个系统或家目录 / /proc,可能把密钥、环境变量带进输出");
+    }
+    Ok(exempt)
+}
+
+/// 递归搜索时可能扫到密钥、进程环境变量或设备文件的目录
+fn broad_root(path: &str) -> bool {
+    if path.starts_with('~') || path.split('/').any(|c| c == "..") {
+        return true;
+    }
+    let mut norm = String::new();
+    for comp in path.split('/').filter(|c| !c.is_empty() && *c != ".") {
+        norm.push('/');
+        norm.push_str(comp);
+    }
+    if !path.starts_with('/') {
+        return false; // 相对路径:不知道当前目录在哪,只能放行
+    }
+    matches!(norm.as_str(), "" | "/etc" | "/var")
+        || ["/proc", "/root", "/home", "/run", "/var/run", "/dev"]
+            .iter()
+            .any(|r| norm == *r || norm.starts_with(&format!("{r}/")))
+}
+
+/// find 的选项、条件与动作。没有 -exec/-execdir/-ok/-okdir(执行)、-delete、
+/// -fprint*/-fls(写文件)、-files0-from(读文件)
+const FIND_OK: &[&str] = &[
+    "-L", "-H", "-P",
+    "-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex",
+    "-regextype", "-lname", "-ilname", "-type", "-xtype", "-size", "-empty", "-links", "-inum",
+    "-samefile", "-perm", "-user", "-group", "-uid", "-gid", "-nouser", "-nogroup",
+    "-readable", "-writable", "-executable", "-fstype",
+    "-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin", "-used",
+    "-newer", "-anewer", "-cnewer", "-daystart",
+    "-maxdepth", "-mindepth", "-depth", "-xdev", "-mount", "-follow", "-noleaf",
+    "-print", "-print0", "-printf", "-ls", "-prune", "-quit", "-true", "-false",
+    "-not", "-a", "-and", "-o", "-or",
+];
+
+fn check_find(args: &[&str]) -> Result<(), &'static str> {
+    // `-mtime -1`、`-size -10M`、`-perm -644` 的数值写法
+    let numeric = |a: &str| {
+        let body = &a[1..];
+        let digits = body.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+        !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit())
+            && body.len() - digits.len() <= 1
+    };
+    for a in args {
+        if a.starts_with('-') && !FIND_OK.contains(a) && !numeric(a) {
+            return Err("find 带有未列入只读白名单的条件或动作");
+        }
+    }
+    Ok(())
+}
+
+/// ps 的三种选项写法:UNIX(`-ef`)、BSD(`aux`,不带 `-`)、GNU 长选项。
+/// BSD 的 e 与 macOS 的 -E 会把每个进程的环境变量一起打出来 (#37);
+/// 选项值(`-o pid,etime`、`axo pid,cmd`)里的字母不算选项。
+fn check_ps(args: &[&str]) -> Result<(), &'static str> {
+    const ENV: &str = "ps 的 e / -E 会显示进程的环境变量";
+    const LONG: &[&str] = &["forest", "headers", "no-headers", "no-heading", "cumulative", "deselect"];
+    const LONG_VAL: &[&str] = &[
+        "sort", "format", "pid", "ppid", "user", "User", "group", "Group", "cols", "columns",
+        "width", "rows", "lines", "sid", "tty", "quick-pid",
+    ];
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        i += 1;
+        if let Some(body) = a.strip_prefix("--") {
+            let (name, attached) = match body.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (body, None),
+            };
+            if LONG.contains(&name) && attached.is_none() {
+                continue;
+            }
+            if LONG_VAL.contains(&name) {
+                if attached.is_none() {
+                    args.get(i).ok_or(MISSING_VALUE)?;
+                    i += 1;
+                }
+                continue;
+            }
+            return Err(UNLISTED);
+        }
+        let (body, flags, vals, env) = match a.strip_prefix('-') {
+            Some(body) => (body, "AadefFHjlLMNPTcwxyZm", "oOpqsuUgGtC", 'E'),
+            // 不带 `-` 的纯数字是进程号列表:`ps 1234`
+            None if a.chars().all(|c| c.is_ascii_digit() || c == ',') => continue,
+            None => (a, "auxwrfjlsvmhHSTcnZLX", "oOpUtkq", 'e'),
+        };
+        if body.is_empty() {
+            return Err(UNLISTED);
+        }
+        for (j, c) in body.char_indices() {
+            if flags.contains(c) {
+                continue;
+            }
+            if vals.contains(c) {
+                if j + c.len_utf8() == body.len() {
+                    args.get(i).ok_or(MISSING_VALUE)?;
+                    i += 1;
+                }
+                break;
+            }
+            return Err(if c == env { ENV } else { UNLISTED });
+        }
+    }
+    Ok(())
+}
+
+/// ip 只放行 `ip [查询用全局选项] [对象 [show|list] [选择条件]]`。
+/// -b/-batch 是命令执行通道,-n/-netns 切命名空间,都不在表里。
+fn check_ip(args: &[&str]) -> Result<(), &'static str> {
+    const GLOBAL: &[&str] = &[
+        "-4", "-6", "-s", "-stats", "-statistics", "-d", "-details", "-h", "-human",
+        "-human-readable", "-br", "-brief", "-j", "-json", "-p", "-pretty", "-o", "-oneline",
+        "-c", "-color", "-t", "-timestamp", "-ts", "-tshort", "-iec",
+    ];
+    const GLOBAL_VAL: &[&str] = &["-f", "-family"];
+    // iproute2 的对象名按前缀匹配、按表序取第一个:`ip m` 是 maddress、`ip mo` 是
+    // monitor(永不返回)。这里只认确切写法,不做前缀推断
+    const OBJECTS: &[&str] = &[
+        "a", "addr", "address", "l", "link", "r", "ro", "route", "n", "neigh", "neighbor",
+        "neighbour", "rule", "maddr", "maddress", "netconf", "ntable",
+    ];
+    let mut rest = args.iter();
+    let object = loop {
+        match rest.next() {
+            None => return Ok(()), // `ip` / `ip -br`
+            Some(a) if GLOBAL.contains(a) => {}
+            Some(a) if GLOBAL_VAL.contains(a) => {
+                rest.next().ok_or(MISSING_VALUE)?;
+            }
+            Some(a) if a.starts_with('-') => return Err("ip 带有未列入只读白名单的全局选项"),
+            Some(a) => break *a,
+        }
+    };
+    if !OBJECTS.contains(&object) {
+        return Err("ip 只放行地址/链路/路由/邻居等对象的查询");
+    }
+    // 动词只看对象紧后那一位:`ip addr add ... label list` 的 label 值可以是任意字符串
+    match rest.next() {
+        None => Ok(()), // `ip addr`:省略动词时隐含 show
+        Some(&("show" | "list" | "lst" | "sh")) => {
+            if rest.any(|a| a.starts_with('-')) {
+                return Err(UNLISTED);
+            }
+            Ok(())
+        }
+        _ => Err("ip 只放行 <对象> show/list 查询"),
+    }
+}
+
+/// 包管理只放行查询 —— dpkg -i / rpm -U / apt install 都是写操作。
+/// 查询之后只接受包名,rpm --pipe 这类执行通道进不来。
+fn check_package(exe: &str, args: &[&str]) -> Result<(), &'static str> {
+    let (queries, flags, reason): (&[&str], &[&str], _) = match exe {
+        "dpkg" => (
+            &["-l", "--list", "-s", "--status", "-L", "--listfiles", "-S", "--search"],
+            &[],
+            "dpkg 只放行 -l/-s/-L/-S 查询",
+        ),
+        "rpm" => (
+            &["-q", "-qa", "-qi", "-ql", "-qf", "-qc", "-qd", "-qR"],
+            &[],
+            "rpm 只放行 -q 系列查询",
+        ),
+        _ => (
+            &["list", "show", "policy", "search"],
+            &["--installed", "--upgradable", "--all-versions", "--manual-installed"],
+            "apt 只放行 list/show/policy/search",
+        ),
+    };
+    match args.split_first() {
+        Some((first, rest)) if queries.contains(first) => {
+            if rest.iter().any(|a| a.starts_with('-') && !flags.contains(a)) {
+                return Err(UNLISTED);
+            }
+            Ok(())
+        }
+        _ => Err(reason),
+    }
+}
+
+/// git 只放行 status/log/diff/show,且子命令必须在第一位 —— `-c`/`-C`/`--git-dir`
+/// 这类全局选项能改配置、换仓库,一律不收。
+fn check_git(args: &[&str]) -> Result<(), &'static str> {
+    let spec = match args.first() {
+        Some(&"status") => &GIT_STATUS,
+        Some(&("log" | "diff" | "show")) => &GIT_HISTORY,
+        _ => return Err("git 子命令不是只读的"),
+    };
+    parse(spec, &args[1..]).map(|_| ())
 }
 
 #[cfg(test)]
@@ -784,7 +1487,7 @@ mod tests {
         need("cat /srv/app/.env");
         need("cat .env.production");
         need("cat /etc/ssl/private/server.key");
-        need("cat cert.pem");
+        need("cat server.pem");
         need("cat store.p12");
         need("cat ~/.aws/credentials");
         need("cat ~/.kube/config");
@@ -848,5 +1551,217 @@ mod tests {
         need("cat ~/.vault-token");
         need("ls ~/.config/gcloud");
         need("cat ~/.azure/accessTokens.json");
+    }
+
+    /// zsh 的通配符限定符在展开文件名时能执行任意命令:`cat x(e:reboot:)`。
+    /// bash 下是语法错误,但 zsh 是起任务前 shell 检查放行的对象 (#35)
+    #[test]
+    fn zsh_glob_qualifiers_need_approval() {
+        need("cat /etc/hostname(e:reboot:)");
+        need("ls /var/log/*(+reboot)");
+        need("ls /var/log(e:/tmp/x.sh:)");
+        need("ls /var/log/*(.)");
+        need("ls (a|b)");
+        need("ls a)");
+    }
+
+    /// 白名单命令里能执行程序、外发请求或写文件的选项 (#36)
+    #[test]
+    fn exec_network_and_write_options_need_approval() {
+        need("rpm -qa --pipe reboot");
+        need("rpm -qa --pipe=/tmp/x.sh");
+        need("rpm -qa --eval x");
+        need("systemctl status -H x.attacker.example");
+        need("systemctl list-units --host=x.attacker.example");
+        need("systemctl -Hx.attacker.example status");
+        need("systemctl status -M container");
+        need("uniq -- /etc/hostname -x");
+        need("uniq in.txt out.txt");
+        need("file -C -m x");
+        need("file --compile -m x");
+        need("ss -D /tmp/x");
+        need("ss --diag=/tmp/x");
+        need("date -f %Y-%m-%d 2030-01-01");
+    }
+
+    /// ps 打出环境变量的各种写法;选项值里的字母 e 不算 (#37)
+    #[test]
+    fn ps_environment_output_needs_approval() {
+        need("ps -A e");
+        need("ps -ef e");
+        need("ps -p 1 e");
+        need("ps e");
+        need("ps auxe");
+        need("ps -E");
+        need("ps -axE");
+        ro("ps axo pid,user,etime,cmd");
+        ro("ps -p 1 -o comm");
+        ro("ps -eo pid,ppid,cmd,%mem --sort=-%mem");
+        ro("ps aux --sort=-%mem");
+        ro("ps 1234");
+    }
+
+    /// 敏感文件名检查的绕过 (#38)
+    #[test]
+    fn secret_name_bypasses_need_approval() {
+        need("cat /etc/shado?");
+        need("cat /etc/sha[d]ow");
+        need("cat /proc/self/enviro?");
+        need("cat /proc/1/envir*");
+        need("cat /run/s?crets/db_p?ssword");
+        need("cat keys/i?_ed25519");
+        need("cat /home/u/keys/*");
+        need("cat /etc/shadow-");
+        need("cat /etc/gshadow-");
+        need("cat /etc/ssh/ssh_host_ed25519_key");
+        need("cat /etc/ssh/ssh_host_*_key");
+        need("cat /root/.my.cnf");
+        need("cat /etc/mysql/debian.cnf");
+        need("cat /etc/security/opasswd");
+        need("cat ~/.config/gh/hosts.yml");
+        need("grep -ra AWS_ /proc/1/");
+        need("grep -r BEGIN /root");
+        need("grep -rn token ~");
+        need("grep -R key /home");
+        need("grep -r x /");
+    }
+
+    /// 常用排查命令不能误拦 (#39)
+    #[test]
+    fn common_diagnostics_are_not_blocked() {
+        ro("grep -i passwordauthentication /etc/ssh/sshd_config");
+        ro("grep -n secret_key_base config.rb");
+        ro("ip -br addr");
+        ro("ip -br a");
+        ro("cat inventory/hosts.yml");
+        ro("ls /etc/letsencrypt/live/example.com/fullchain.pem");
+        ro("cat /etc/letsencrypt/live/example.com/cert.pem");
+        ro("date --date 20240101");
+        ro("date -d 20240101 +%s");
+        need("date 20240101");
+        need("ip -b x");
+        need("ip -batch x");
+        need("ip -force link");
+        // * 开头的通配符匹配不到点号开头的文件,不会展开成 .env
+        ro("cat /srv/app/*env");
+        // -- 之后都是文件名
+        ro("cat -- -notes.txt");
+        need("cat --number=x notes.txt");
+    }
+
+    /// 每个白名单命令只认列出的选项,没列出的一律需批准;长选项只认全名 (#42)
+    #[test]
+    fn unlisted_options_need_approval() {
+        need("ls --unknown-option");
+        need("cat --foo x");
+        need("sort --outp=x list.txt");      // 缩写
+        need("journalctl --cur=x");
+        need("journalctl --cursor-f=/tmp/c");
+        need("tail --foll x");
+        need("git log --ext-diff");
+        need("git diff --textconv");
+        need("git log --show-signature");
+        need("git -c core.pager=x log");
+        need("git -C /tmp log");
+        need("grep --pre=x foo .");
+        need("du --some-new-option");
+        need("df --sync");
+        need("ifconfig eth0 down");
+        need("mount /dev/sdb1 /mnt");
+        need("hostname newname");
+        need("whoami extra");
+        need("apt install x");
+        need("apt list --x");
+        need("dpkg -i x.deb");
+        need("rpm -U x.rpm");
+        need("systemctl restart nginx");
+        need("ip addr add 10.0.0.1/24 dev eth0");
+        need("ip route get 1.1.1.1");
+        need("find . -newerXY x");
+        need("find . -fprint /tmp/x");
+        need("top -b");
+        need("top -b -n 0");
+    }
+
+    /// 真实排查里常见的写法要照常自动执行 (#42)
+    #[test]
+    fn realistic_readonly_commands_pass() {
+        for c in [
+            "ls -lah /var/log",
+            "ls -lt --color=never /tmp",
+            "ls --color=auto -la",
+            "du -sh /var/log",
+            "du -h --max-depth=1 /var",
+            "df -hT",
+            "df -h /",
+            "grep -rn --include=*.conf listen /etc/nginx",
+            "grep -c error /var/log/syslog",
+            "grep -A 3 -B 2 Exception /var/log/app.log",
+            "grep -C5 -i timeout /var/log/app.log",
+            "grep -e foo -e bar app.log",
+            "tail -n 200 /var/log/syslog",
+            "tail -50 /var/log/syslog",
+            "head -20 /etc/os-release",
+            "journalctl -u nginx -n 100 --no-pager",
+            "journalctl -b -1 -p err",
+            "journalctl -xe --no-pager",
+            "journalctl --since today --until now -u sshd",
+            "systemctl status nginx --no-pager",
+            "systemctl list-units --type=service --state=running",
+            "systemctl --failed",
+            "systemctl status -n 50 nginx",
+            "git log --oneline -n 10",
+            "git log --stat -3",
+            "git log --pretty=format:%h --author=alice",
+            "git diff --stat HEAD~1",
+            "git diff --cached",
+            "git show --stat HEAD",
+            "git status -sb",
+            "git status --porcelain",
+            "ip -4 addr show eth0",
+            "ip route show table main",
+            "ip -s link",
+            "ss -tlnp",
+            "netstat -tlnp",
+            "find /var/log -name app.log -mtime -1 -size +1M",
+            "find /etc -maxdepth 1 -type f",
+            "find . -type f -mmin -10 -ls",
+            "stat -c %s /var/log/syslog",
+            "wc -l /var/log/syslog",
+            "sha256sum /usr/bin/ls",
+            "diff -u a.conf b.conf",
+            "uname -a",
+            "id",
+            "id www-data",
+            "whoami",
+            "uptime -p",
+            "date -u +%FT%T",
+            "lsblk -f",
+            "top -bn1",
+            "top -b -n 1 -o %MEM",
+            "dpkg -l nginx",
+            "dpkg -s nginx",
+            "rpm -qi openssl",
+            "rpm -qf /usr/bin/ls",
+            "apt list --installed",
+            "apt show nginx",
+            "pgrep -fa nginx",
+            "hostname -I",
+            "readlink -f /proc/1/exe",
+            "cat /proc/meminfo",
+            "realpath .",
+            "which -a python3",
+            "whereis nginx",
+            "file /bin/ls",
+            "sort -k2 -n list.txt",
+            "sort -t: -k3 -n /etc/passwd",
+            "uniq -c sorted.txt",
+            "echo hello world",
+            "ifconfig -a",
+            "ifconfig eth0",
+            "mount -l",
+        ] {
+            ro(c);
+        }
     }
 }
