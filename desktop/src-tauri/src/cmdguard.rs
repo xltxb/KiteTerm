@@ -25,7 +25,9 @@ const SHELL_META: &[&str] = &[">", "<", "|", ";", "&", "$(", "`", "\n", "\r", "#
 /// - `$`:变量展开,`${IFS}` 还会触发字段分割,把一个 token 拆成多个参数
 /// - `{` `}`:花括号展开,`{-delete,-print}` 展开成两个选项
 /// - `!`:历史展开 —— 命令是作为键盘输入注入交互式 shell 的,`!rm` 会被换成之前的命令
-const SHELL_REWRITE: &[char] = &['\'', '"', '\\', '$', '{', '}', '!'];
+/// - `(` `)`:zsh 的通配符限定符,`cat x(e:reboot:)` 展开文件名时会执行 reboot (#35);
+///   还有 zsh 的 `(a|b)` 交替与 bash 的子 shell
+const SHELL_REWRITE: &[char] = &['\'', '"', '\\', '$', '{', '}', '!', '(', ')'];
 
 /// 通配符字符。展开结果取决于远端目录里有哪些文件名 —— 攻击者若能在目录里放一个
 /// 名为 `-delete` 的文件,`find *` 或 `find . -de*` 展开后就带上了这个选项。
@@ -93,7 +95,7 @@ pub fn judge(command: &str) -> Verdict {
     }
 
     if cmd.contains(SHELL_REWRITE) {
-        return Verdict::NeedsApproval("含引号/转义/变量/花括号/历史展开等会改写参数的 shell 语法");
+        return Verdict::NeedsApproval("含引号/转义/变量/括号/花括号/历史展开等会改写参数的 shell 语法");
     }
     if cmd.split_whitespace().any(may_expand_to_option) {
         return Verdict::NeedsApproval("参数含通配符,展开后可能变成选项");
@@ -848,5 +850,17 @@ mod tests {
         need("cat ~/.vault-token");
         need("ls ~/.config/gcloud");
         need("cat ~/.azure/accessTokens.json");
+    }
+
+    /// zsh 的通配符限定符在展开文件名时能执行任意命令:`cat x(e:reboot:)`。
+    /// bash 下是语法错误,但 zsh 是起任务前 shell 检查放行的对象 (#35)
+    #[test]
+    fn zsh_glob_qualifiers_need_approval() {
+        need("cat /etc/hostname(e:reboot:)");
+        need("ls /var/log/*(+reboot)");
+        need("ls /var/log(e:/tmp/x.sh:)");
+        need("ls /var/log/*(.)");
+        need("ls (a|b)");
+        need("ls a)");
     }
 }
