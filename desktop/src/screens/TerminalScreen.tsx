@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { Button, Readout } from "@/components/ui";
 import { AiCommandBar } from "@/components/AiCommandBar";
+import { commandBarKey } from "@/lib/commandTarget";
 import { fmtDuration } from "@/lib/format";
 import { AiFab } from "@/screens/terminal/AiFab";
 import { RightDock } from "@/screens/terminal/RightDock";
@@ -211,6 +212,7 @@ export function TerminalScreen() {
           {cmdOn && cmdBarOpen && <AiCommandBar onClose={() => setCmdBarOpen(false)} />}
           {cmdOn && pendingAiInput && (
             <AiCommandBar
+              key={commandBarKey(pendingAiInput)}
               initialRequest={pendingAiInput.text}
               replaceLineInSession={pendingAiInput.sessionId}
               onClose={clearPendingAiInput}
