@@ -27,7 +27,8 @@ const SHELL_META: &[&str] = &[">", "<", "|", ";", "&", "$(", "`", "\n", "\r", "#
 /// - `!`:历史展开 —— 命令是作为键盘输入注入交互式 shell 的,`!rm` 会被换成之前的命令
 /// - `(` `)`:zsh 的通配符限定符,`cat x(e:reboot:)` 展开文件名时会执行 reboot (#35);
 ///   还有 zsh 的 `(a|b)` 交替与 bash 的子 shell
-const SHELL_REWRITE: &[char] = &['\'', '"', '\\', '$', '{', '}', '!', '(', ')'];
+/// - `^`:zsh 打开 extendedglob(常见)后是取反通配,`sh^x` 能匹配 shadow (#44)
+const SHELL_REWRITE: &[char] = &['\'', '"', '\\', '$', '{', '}', '!', '(', ')', '^'];
 
 /// 通配符字符。展开结果取决于远端目录里有哪些文件名 —— 攻击者若能在目录里放一个
 /// 名为 `-delete` 的文件,`find *` 或 `find . -de*` 展开后就带上了这个选项。
@@ -95,7 +96,7 @@ pub fn judge(command: &str) -> Verdict {
     }
 
     if cmd.contains(SHELL_REWRITE) {
-        return Verdict::NeedsApproval("含引号/转义/变量/括号/花括号/历史展开等会改写参数的 shell 语法");
+        return Verdict::NeedsApproval("含引号/转义/变量/括号/花括号/历史展开/^ 等会改写参数的 shell 语法");
     }
     if cmd.split_whitespace().any(may_expand_to_option) {
         return Verdict::NeedsApproval("参数含通配符,展开后可能变成选项");
@@ -118,11 +119,12 @@ pub fn judge(command: &str) -> Verdict {
         Ok(exempt) => exempt,
         Err(reason) => return Verdict::NeedsApproval(reason),
     };
-    let secret = args
-        .iter()
-        .enumerate()
-        .any(|(i, a)| !exempt.contains(&i) && touches_secret(a));
-    if secret {
+    let checked = || args.iter().enumerate().filter(|(i, _)| !exempt.contains(i)).map(|(_, a)| *a);
+    if CONTENT_READERS.contains(&exe) && checked().any(device_path) {
+        return Verdict::NeedsApproval("读设备文件可能挂起、耗尽内存或读到终端输入");
+    }
+    let listing = LISTING.contains(&exe);
+    if checked().any(|a| touches_secret(a, listing)) {
         return Verdict::NeedsApproval("涉及密钥、凭据、环境变量或命令历史,输出会发给 AI 服务商");
     }
     Verdict::ReadOnly
@@ -151,17 +153,29 @@ pub(crate) fn is_deceptive(c: char) -> bool {
 /// 真正挡住外泄的是网络命令不进白名单,这里是减少密钥被送出去的机会。
 ///
 /// 每个路径分量都当作通配符模式处理:只要它**有可能**匹配某个敏感名字就算敏感,
-/// 所以 `shado?`、`sha[d]ow`、`enviro*` 都绕不过去 (#38)。
-fn touches_secret(token: &str) -> bool {
+/// 所以 `shado?`、`enviro*` 都绕不过去 (#38)。`[...]` 字符类有 `[[:alpha:]]`、
+/// `[[=e=]]` 等多种写法,不去解析,含 `[` 的分量一律算敏感 (#44)。
+///
+/// `listing` 为真时(只输出名字、大小、类型的命令)跳过含通配符的分量:
+/// `ls /var/log/*` 不读任何文件内容 (#50)。
+fn touches_secret(token: &str, listing: bool) -> bool {
     let lower = token.to_ascii_lowercase();
     // `--名字=值` 只看值;其余选项形态照常按路径检查
     let value = match lower.strip_prefix("--").and_then(|r| r.split_once('=')) {
         Some((_, v)) => v,
         None => lower.as_str(),
     };
-    let comps: Vec<Glob> = value.split('/').map(Glob::parse).collect();
+    // git 的 `HEAD:.env`、`:path` 冒号后面也是路径 (#46)
+    let raw: Vec<&str> = value.split(['/', ':']).collect();
+    if raw.iter().any(|c| c.contains('[')) {
+        return !listing;
+    }
+    let comps: Vec<Glob> = raw.iter().map(|c| Glob::parse(c)).collect();
     comps.iter().enumerate().any(|(k, g)| {
         if g.toks.is_empty() || g.literal().is_some_and(|l| PUBLIC_NAMES.contains(&l.as_str())) {
+            return false;
+        }
+        if listing && g.literal().is_none() {
             return false;
         }
         if SECRET_EXACT.iter().chain(SECRET_SUFFIXES).any(|p| g.may_match(p)) {
@@ -186,15 +200,42 @@ const SECRET_EXACT: &[&str] = &[
     ".env", ".netrc", ".pgpass", ".git-credentials", ".npmrc", ".pypirc",
     ".vault-token", "gcloud", ".azure", ".my.cnf", "debian.cnf",
     "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+    // zsh 常见的 HISTFILE(#48)
+    ".zhistory", ".histfile",
+    // 云、集群、同步工具与 web 认证的凭据文件
+    ".s3cfg", ".boto", ".terraformrc", ".htpasswd",
 ];
+
+/// 会读出文件内容的命令:读设备文件会挂起、吃满内存,`/dev/tty` 还会读到用户的按键 (#49)
+const CONTENT_READERS: &[&str] = &[
+    "cat", "head", "tail", "grep", "egrep", "fgrep", "sort", "uniq", "diff", "wc",
+    "sha256sum", "md5sum",
+];
+
+/// 只输出名字、大小、类型等元数据的命令
+const LISTING: &[&str] = &[
+    "ls", "du", "stat", "file", "wc", "find", "readlink", "realpath", "df", "lsblk",
+];
+
+/// `/dev/` 下除 `/dev/null` 以外的路径,以及 `/proc/<pid>/fd/` 下的描述符
+fn device_path(token: &str) -> bool {
+    let value = match token.strip_prefix("--").and_then(|r| r.split_once('=')) {
+        Some((_, v)) => v,
+        None => token,
+    };
+    let fd = value.starts_with("/proc/") && value.split('/').any(|c| c == "fd" || c == "fdinfo");
+    (value.starts_with("/dev/") && value.trim_end_matches('/') != "/dev/null") || fd
+}
 /// 后缀:私钥、证书库、shell 历史、`ssh_host_*_key` 这类主机私钥
 const SECRET_SUFFIXES: &[&str] = &[
     "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*_history", "*_key",
 ];
-/// 前缀 / 包含类,只对不含 `*` 的分量检查
+/// 前缀 / 包含类与名字普通的,只对不含 `*` 的分量检查
 const SECRET_LOOSE: &[&str] = &[
     "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", ".env.*",
     "*secret*", "*password*", "*credential*",
+    // 名字普通、容易与 `*.conf` 撞上的凭据文件(#48)
+    "admin.conf", "kubeconfig", "rclone.conf", "credentials.tfrc.json",
 ];
 /// 公开证书,虽然是 .pem 但不含私钥 (#39)
 const PUBLIC_NAMES: &[&str] = &["fullchain.pem", "cert.pem", "chain.pem"];
@@ -204,10 +245,9 @@ enum Tok {
     Lit(char),
     Any,
     Star,
-    Class(Vec<(char, char)>, bool),
 }
 
-/// shell 通配符模式(`*` `?` `[...]`),用来判断「这个分量能不能展开成某个敏感名字」
+/// shell 通配符模式(`*` `?`;含 `[` 的分量在 touches_secret 里直接算敏感),用来判断「这个分量能不能展开成某个敏感名字」
 struct Glob {
     toks: Vec<Tok>,
 }
@@ -221,14 +261,6 @@ impl Glob {
             match chars[i] {
                 '*' => toks.push(Tok::Star),
                 '?' => toks.push(Tok::Any),
-                '[' => {
-                    if let Some((tok, next)) = parse_class(&chars, i) {
-                        toks.push(tok);
-                        i = next;
-                        continue;
-                    }
-                    toks.push(Tok::Lit('['));
-                }
                 c => toks.push(Tok::Lit(c)),
             }
             i += 1;
@@ -264,31 +296,6 @@ impl Glob {
     }
 }
 
-fn parse_class(chars: &[char], start: usize) -> Option<(Tok, usize)> {
-    let mut i = start + 1;
-    let negated = matches!(chars.get(i), Some('!' | '^'));
-    if negated {
-        i += 1;
-    }
-    let mut ranges = Vec::new();
-    let mut first = true;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == ']' && !first {
-            return Some((Tok::Class(ranges, negated), i + 1));
-        }
-        first = false;
-        if chars.get(i + 1) == Some(&'-') && chars.get(i + 2).is_some_and(|&e| e != ']') {
-            ranges.push((c, chars[i + 2]));
-            i += 3;
-        } else {
-            ranges.push((c, c));
-            i += 1;
-        }
-    }
-    None
-}
-
 fn intersect(a: &[Tok], b: &[Tok], i: usize, j: usize, memo: &mut Vec<Option<bool>>) -> bool {
     let key = i * (b.len() + 1) + j;
     if let Some(v) = memo[key] {
@@ -308,13 +315,9 @@ fn intersect(a: &[Tok], b: &[Tok], i: usize, j: usize, memo: &mut Vec<Option<boo
 }
 
 fn same_char_possible(x: &Tok, y: &Tok) -> bool {
-    let in_class = |c: char, ranges: &[(char, char)], neg: bool| {
-        ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi) != neg
-    };
     match (x, y) {
         (Tok::Lit(p), Tok::Lit(q)) => p == q,
-        (Tok::Lit(c), Tok::Class(r, n)) | (Tok::Class(r, n), Tok::Lit(c)) => in_class(*c, r, *n),
-        _ => true, // `?` 对任何字符、两个字符类之间:按可能相交算
+        _ => true, // `?` 对任何字符
     }
 }
 
@@ -691,8 +694,33 @@ const SYSTEMCTL: Spec = Spec {
 };
 const SYSTEMCTL_SUBCOMMANDS: &[&str] = &[
     "status", "is-active", "is-enabled", "is-failed", "list-units", "list-unit-files",
-    "list-timers", "show",
+    "list-timers",
 ];
+/// `systemctl show` 不带 -p 会打出全部属性,含 Environment=(常有密码)与
+/// ExecStart 的命令行参数;只放行这些状态类属性 (#47)
+const SHOW_PROPERTIES: &[&str] = &[
+    "Id", "Names", "Description", "LoadState", "ActiveState", "SubState", "UnitFileState",
+    "MainPID", "ExecMainPID", "ExecMainStatus", "ExecMainStartTimestamp", "Result",
+    "NRestarts", "Restart", "Type", "StatusText", "FragmentPath",
+    "ActiveEnterTimestamp", "ActiveExitTimestamp", "InactiveEnterTimestamp",
+    "InactiveExitTimestamp", "StateChangeTimestamp",
+    "MemoryCurrent", "CPUUsageNSec", "TasksCurrent", "User", "Group",
+];
+
+fn check_systemctl_show(p: &Parsed) -> Result<(), &'static str> {
+    const REASON: &str = "systemctl show 须用 -p 指定状态类属性,否则会带出 Environment 等配置";
+    let props: Vec<&str> = p
+        .opts
+        .iter()
+        .filter(|o| matches!(o.name, Name::Short('p' | 'P') | Name::Long("property")))
+        .filter_map(|o| o.value)
+        .flat_map(|v| v.split(','))
+        .collect();
+    if props.is_empty() || !props.iter().all(|x| SHOW_PROPERTIES.contains(x)) {
+        return Err(REASON);
+    }
+    Ok(())
+}
 /// 没有 -f/--follow、--cursor-file(写文件)、-M(进容器)以及清理/轮转/落盘等维护选项
 const JOURNALCTL: Spec = Spec {
     short: "aeklmNqrx",
@@ -882,9 +910,17 @@ fn check_args(exe: &str, args: &[&str]) -> Result<Vec<usize>, &'static str> {
         }
         "systemctl" => match p.pos.first() {
             None => Ok(Vec::new()), // `systemctl --failed` 等于 list-units
+            Some((_, "show")) => check_systemctl_show(&p).map(|_| Vec::new()),
             Some((_, sub)) if SYSTEMCTL_SUBCOMMANDS.contains(sub) => Ok(Vec::new()),
             _ => Err("systemctl 子命令不是只读的"),
         },
+        "diff" => {
+            let recursive = p.has(Name::Short('r')) || p.has(Name::Long("recursive"));
+            if recursive && p.pos.iter().any(|(_, path)| !recursive_root_ok(path)) {
+                return Err(RECURSIVE);
+            }
+            Ok(Vec::new())
+        }
         _ => Ok(Vec::new()),
     }
 }
@@ -903,34 +939,37 @@ fn check_grep(p: &Parsed) -> Result<Vec<usize>, &'static str> {
             paths = rest;
         }
     }
+    // -d/--directories 的值可以缩写(`-d rec`),只认确切的 read / skip 为不递归 (#45)
     let recursive = p.opts.iter().any(|o| match o.name {
         Name::Short('r' | 'R') | Name::Long("recursive" | "dereference-recursive") => true,
-        Name::Short('d') | Name::Long("directories") => o.value == Some("recurse"),
+        Name::Short('d') | Name::Long("directories") => !matches!(o.value, Some("read" | "skip")),
         _ => false,
     });
-    if recursive && paths.iter().any(|(_, path)| broad_root(path)) {
-        return Err("递归搜索整个系统或家目录 / /proc,可能把密钥、环境变量带进输出");
+    if recursive && paths.iter().any(|(_, path)| !recursive_root_ok(path)) {
+        return Err(RECURSIVE);
     }
     Ok(exempt)
 }
 
-/// 递归搜索时可能扫到密钥、进程环境变量或设备文件的目录
-fn broad_root(path: &str) -> bool {
+const RECURSIVE: &str = "递归读取只自动放行相对路径与 /var/log,其他目录可能带出密钥";
+
+/// 递归读取(grep -r、diff -r)可以自动执行的起点:不含 `~`、`..` 的相对路径,
+/// 或 /var/log 下。其余绝对路径不论是 /root 还是 /etc/ssh、/var/www,
+/// 里面都可能有私钥、.env,按名字列不完 (#45)
+fn recursive_root_ok(path: &str) -> bool {
     if path.starts_with('~') || path.split('/').any(|c| c == "..") {
-        return true;
-    }
-    let mut norm = String::new();
-    for comp in path.split('/').filter(|c| !c.is_empty() && *c != ".") {
-        norm.push('/');
-        norm.push_str(comp);
+        return false;
     }
     if !path.starts_with('/') {
-        return false; // 相对路径:不知道当前目录在哪,只能放行
+        return true; // 相对路径:不知道当前目录在哪,只能放行
     }
-    matches!(norm.as_str(), "" | "/etc" | "/var")
-        || ["/proc", "/root", "/home", "/run", "/var/run", "/dev"]
-            .iter()
-            .any(|r| norm == *r || norm.starts_with(&format!("{r}/")))
+    let norm: Vec<&str> = path.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+    norm.len() >= 2 && norm[0] == "var" && norm[1] == "log"
+}
+
+/// 绝对路径、家目录或往上跳出当前目录
+fn escapes_cwd(path: &str) -> bool {
+    path.starts_with('/') || path.starts_with('~') || path.split('/').any(|c| c == "..")
 }
 
 /// find 的选项、条件与动作。没有 -exec/-execdir/-ok/-okdir(执行)、-delete、
@@ -1104,7 +1143,12 @@ fn check_git(args: &[&str]) -> Result<(), &'static str> {
         Some(&("log" | "diff" | "show")) => &GIT_HISTORY,
         _ => return Err("git 子命令不是只读的"),
     };
-    parse(spec, &args[1..]).map(|_| ())
+    let p = parse(spec, &args[1..])?;
+    // 在仓库外,git diff 会自动按 --no-index 比较两个目录,递归读出全部文件 (#45)
+    if p.pos.iter().any(|(_, a)| escapes_cwd(a)) {
+        return Err("git 带仓库外路径时会直接读取任意目录");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1141,7 +1185,7 @@ mod tests {
         ro("systemctl is-active sshd");
         ro("systemctl is-enabled sshd");
         ro("systemctl list-units");
-        ro("systemctl show sshd");
+        ro("systemctl show -p ActiveState sshd");
         ro("ip addr show");
         ro("ip route");
         ro("ip");
@@ -1392,7 +1436,7 @@ mod tests {
     /// 还是同一个选项,不会变成别的选项 —— 不该拦。(#25)
     #[test]
     fn globs_in_long_option_values_are_fine() {
-        ro("grep -rn old_api --include=*.py /srv/app");
+        ro("grep -rn old_api --include=*.py app");
         ro("grep -rn TODO --exclude=*.min.js .");
 
         // 选项名部分带通配符仍要拦:可能展开成任意选项
@@ -1694,7 +1738,8 @@ mod tests {
             "du -h --max-depth=1 /var",
             "df -hT",
             "df -h /",
-            "grep -rn --include=*.conf listen /etc/nginx",
+            "grep -rn --include=*.conf listen nginx",
+            "grep -rn error /var/log/nginx",
             "grep -c error /var/log/syslog",
             "grep -A 3 -B 2 Exception /var/log/app.log",
             "grep -C5 -i timeout /var/log/app.log",
@@ -1763,5 +1808,136 @@ mod tests {
         ] {
             ro(c);
         }
+    }
+
+    /// 字符类与 zsh 扩展通配符都绕不过敏感名检查 (#44)
+    #[test]
+    fn bracket_classes_and_zsh_negation_need_approval() {
+        need("cat /etc/[[:alpha:]]hadow");
+        need("cat /proc/self/[[:alpha:]]nviron");
+        need("head -c 300 /proc/1/[[:lower:]]nviron");
+        need("cat /srv/app/db_[[:alpha:]]assword.txt");
+        need("cat /etc/[[.s.]]hadow");
+        need("cat /etc/[[=s=]]hadow");
+        need("cat /etc/[a-z]hadow");
+        need("cat /etc/sh^x");
+        need("cat /etc/^passwd");
+        need("grep ^root /etc/passwd");
+    }
+
+    /// 递归读取只放行相对路径与 /var/log (#45)
+    #[test]
+    fn recursive_reads_stay_out_of_sensitive_trees() {
+        need("diff -rN /root /mnt");
+        need("diff -r /home/alice /home/bob");
+        need("diff --recursive a /etc");
+        need("diff -r ../a b");
+        need("git diff /root /mnt");
+        need("git diff -a /root /mnt");
+        need("git diff ~ x");
+        need("git log -- ../other");
+        need("grep -d rec . /root");
+        need("grep -drec . /");
+        need("grep --directories=recu . /root");
+        need("grep -d recurse . /srv");
+        need("grep -r . /etc/ssh");
+        need("grep -r . /etc/ssl");
+        need("grep -r . /var/www");
+        need("grep -r -e . /etc/kubernetes");
+        need("grep -rn --include=*.conf listen /etc/nginx");
+        ro("grep -rn error /var/log/nginx");
+        ro("grep -r error logs");
+        ro("grep -d skip x /etc/hosts");
+        ro("diff -u a.conf b.conf");
+        ro("diff -r conf.old conf");
+        ro("git diff HEAD~1 -- src");
+        ro("git diff --stat");
+    }
+
+    /// git 的 `<rev>:<路径>` 同样按路径检查 (#46)
+    #[test]
+    fn git_revision_paths_are_checked() {
+        need("git show HEAD:.env");
+        need("git show :.env");
+        need("git show HEAD:id_rsa");
+        need("git show HEAD~2:config/secrets.yml");
+        need("git show main:deploy/.env.production");
+        ro("git show HEAD:README.md");
+        ro("git show HEAD:src/main.rs");
+    }
+
+    /// systemctl show 会带出服务的 Environment=,只放行指定的非环境变量属性 (#47)
+    #[test]
+    fn systemctl_show_needs_explicit_safe_properties() {
+        need("systemctl show nginx");
+        need("systemctl show");
+        need("systemctl show -p Environment nginx");
+        need("systemctl show --property=Environment nginx");
+        need("systemctl show -p ActiveState,Environment nginx");
+        need("systemctl show -p EnvironmentFiles nginx");
+        need("systemctl show -p ExecStart nginx");
+        ro("systemctl show -p ActiveState nginx");
+        ro("systemctl show -p MainPID,ActiveState,SubState --value nginx");
+        ro("systemctl show --property=ActiveState nginx");
+        ro("systemctl status nginx");
+    }
+
+    /// 更多 shell 历史与云 / 集群凭据文件 (#48)
+    #[test]
+    fn more_credential_files_need_approval() {
+        for c in [
+            "cat ~/.zhistory",
+            "cat ~/.histfile",
+            "cat ~/.local/share/fish/fish_history",
+            "cat ~/.s3cfg",
+            "cat ~/.boto",
+            "cat ~/.terraformrc",
+            "cat ~/.terraform.d/credentials.tfrc.json",
+            "cat /etc/kubernetes/admin.conf",
+            "cat ~/.kube/config",
+            "cat ~/.config/rclone/rclone.conf",
+            "cat ~/.htpasswd",
+            "cat /etc/nginx/.htpasswd",
+            "cat ~/.mysql_history",
+            "cat ~/.psql_history",
+        ] {
+            need(c);
+        }
+        ro("cat /etc/kubernetes/manifests/kube-apiserver.yaml");
+        ro("cat /var/log/history.log");
+    }
+
+    /// 读设备文件会挂起、吃内存或读到终端输入 (#49)
+    #[test]
+    fn device_files_need_approval() {
+        need("tail /dev/zero");
+        need("sort /dev/zero");
+        need("grep x /dev/zero");
+        need("cat /dev/urandom");
+        need("head -n1 /dev/tty");
+        need("wc -l /dev/stdin");
+        need("cat /dev/fd/0");
+        need("cat /proc/self/fd/0");
+        need("sha256sum /dev/sda");
+        ro("cat /dev/null");
+        ro("ls -la /dev");
+        ro("ls -l /dev/sda1");
+        ro("df -h /dev/sda1");
+        ro("lsblk /dev/sda");
+        ro("stat /dev/sda");
+    }
+
+    /// 只列名字或元数据的命令,裸通配符不算读密钥 (#50)
+    #[test]
+    fn listing_globs_are_not_secret_reads() {
+        ro("ls /var/log/*");
+        ro("du -sh /home/*");
+        ro("ls -ld /etc/nginx/sites-enabled/*");
+        ro("stat /etc/*");
+        ro("wc -l /var/log/*");
+        need("cat /home/u/keys/*");
+        need("head /etc/ssh/ssh_host_*_key");
+        ro("ls -l /etc/[[:alpha:]]hadow"); // 只列名字
+        need("ls ~/.ssh");
     }
 }
