@@ -119,6 +119,17 @@ const needsApproval: AgentStepResult =
   check(e.tasks.s.endReason === "已按你的要求停止", "停止后探测通过,结束原因仍是用户停止");
   check(e.asks.length === 0, "停止后探测通过也不该去问 AI");
 }
+{
+  // 探测期间既点了停止、AI 功能又被关掉:用户先表达了停止,结束原因仍是用户停止 (#51)
+  const e = env({ holdShell: true });
+  void e.engine.start("s", "看看磁盘");
+  await tick();
+  e.engine.stop("s");
+  e.state.enabled = false;
+  e.shellChecks[0].resolve();
+  await tick();
+  check(e.tasks.s.endReason === "已按你的要求停止", "停止后关掉 AI,结束原因仍是用户停止");
+}
 
 // ---- 需批准:停下等用户,批准后以 approved=true 执行并继续 ----
 {
