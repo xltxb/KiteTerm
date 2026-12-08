@@ -120,8 +120,14 @@ pub fn judge(command: &str) -> Verdict {
         Err(reason) => return Verdict::NeedsApproval(reason),
     };
     let checked = || args.iter().enumerate().filter(|(i, _)| !exempt.contains(i)).map(|(_, a)| *a);
-    if CONTENT_READERS.contains(&exe) && checked().any(device_path) {
-        return Verdict::NeedsApproval("读设备文件可能挂起、耗尽内存或读到终端输入");
+    if CONTENT_READERS.contains(&exe) {
+        // 含 grep 的匹配模式:它同样会被 shell 展开成文件名
+        if args.iter().any(|a| unpredictable_glob(a)) {
+            return Verdict::NeedsApproval("读内容的命令里含通配符,展开成哪些文件无法预知");
+        }
+        if checked().any(device_path) {
+            return Verdict::NeedsApproval("读设备文件可能挂起、耗尽内存或读到终端输入");
+        }
     }
     let listing = LISTING.contains(&exe);
     if checked().any(|a| touches_secret(a, listing)) {
@@ -167,15 +173,16 @@ fn touches_secret(token: &str, listing: bool) -> bool {
     };
     // git 的 `HEAD:.env`、`:path` 冒号后面也是路径 (#46)
     let raw: Vec<&str> = value.split(['/', ':']).collect();
-    if raw.iter().any(|c| c.contains('[')) {
-        return !listing;
+    if !listing && raw.iter().any(|c| c.contains('[')) {
+        return true;
     }
     let comps: Vec<Glob> = raw.iter().map(|c| Glob::parse(c)).collect();
     comps.iter().enumerate().any(|(k, g)| {
         if g.toks.is_empty() || g.literal().is_some_and(|l| PUBLIC_NAMES.contains(&l.as_str())) {
             return false;
         }
-        if listing && g.literal().is_none() {
+        // 列名命令只跳过含通配符的这一个分量,`~/.ssh/[a-z]*` 里的 .ssh 照查 (#56)
+        if listing && raw[k].contains(GLOB) {
             return false;
         }
         if SECRET_EXACT.iter().chain(SECRET_SUFFIXES).any(|p| g.may_match(p)) {
@@ -187,11 +194,23 @@ fn touches_secret(token: &str, listing: bool) -> bool {
         if !g.has_star() && SECRET_LOOSE.iter().any(|p| g.may_match(p)) {
             return true;
         }
-        // GitHub CLI 在没有系统钥匙串时把令牌明文存在 ~/.config/gh/hosts.yml;
-        // 别处的 hosts.yml(Ansible 清单)是普通文件
-        k > 0 && g.may_match("hosts.yml") && comps[k - 1].may_match("gh")
+        SECRET_PATHS.iter().any(|path| {
+            k + 1 >= path.len()
+                && path.iter().enumerate().all(|(j, name)| comps[k + 1 - path.len() + j].may_match(name))
+        })
     })
 }
+
+/// 名字本身普通、只在特定位置才是凭据的路径(按末尾几段匹配)
+const SECRET_PATHS: &[&[&str]] = &[
+    // GitHub CLI 在没有系统钥匙串时把令牌明文存在 ~/.config/gh/hosts.yml;
+    // 别处的 hosts.yml(Ansible 清单)是普通文件
+    &["gh", "hosts.yml"],
+    // 全局环境变量,常被拿来放密钥(#57)
+    &["etc", "environment"],
+    // k3s 集群加入令牌
+    &["k3s", "server", "token"],
+];
 
 /// 路径分量可能等于这些名字时视为敏感
 const SECRET_EXACT: &[&str] = &[
@@ -204,6 +223,8 @@ const SECRET_EXACT: &[&str] = &[
     ".zhistory", ".histfile",
     // 云、集群、同步工具与 web 认证的凭据文件
     ".s3cfg", ".boto", ".terraformrc", ".htpasswd",
+    // WireGuard 配置含私钥;k3s.yaml 是管理员 kubeconfig(#57)
+    "wireguard", "k3s.yaml",
 ];
 
 /// 会读出文件内容的命令:读设备文件会挂起、吃满内存,`/dev/tty` 还会读到用户的按键 (#49)
@@ -217,14 +238,54 @@ const LISTING: &[&str] = &[
     "ls", "du", "stat", "file", "wc", "find", "readlink", "realpath", "df", "lsblk",
 ];
 
-/// `/dev/` 下除 `/dev/null` 以外的路径,以及 `/proc/<pid>/fd/` 下的描述符
+/// 设备文件与能通向设备或别的进程的 /proc 路径 (#49, #55)。
+/// 先去掉空分量与 `.`:`//dev/tty`、`/./dev/tty` 都是 /dev/tty
 fn device_path(token: &str) -> bool {
     let value = match token.strip_prefix("--").and_then(|r| r.split_once('=')) {
         Some((_, v)) => v,
         None => token,
     };
-    let fd = value.starts_with("/proc/") && value.split('/').any(|c| c == "fd" || c == "fdinfo");
-    (value.starts_with("/dev/") && value.trim_end_matches('/') != "/dev/null") || fd
+    let comps: Vec<&str> = value.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+    let climbs = comps.contains(&"..");
+    if !value.starts_with('/') {
+        // 当前目录可能就是 /:`dev/tty`、`../../dev/tty`
+        return comps.first() == Some(&"dev") || (climbs && comps.contains(&"dev"));
+    }
+    match comps.as_slice() {
+        ["dev", "null"] => false,
+        ["dev", ..] => true,
+        // fd 指向终端;root / cwd 能绕回任意路径;kcore / mem 是内存
+        ["proc", rest @ ..] => rest
+            .iter()
+            .any(|c| matches!(*c, "fd" | "fdinfo" | "root" | "cwd" | "kcore" | "mem")),
+        _ => climbs && comps.contains(&"dev"),
+    }
+}
+
+/// 读内容的命令里,展开结果判定预知不了的通配符 (#53)。
+///
+/// 按名字猜敏感对通配符靠不住:展开取决于远端有哪些文件,还取决于用户的 shell 选项 ——
+/// bash dotglob / zsh globdots 让 `*` 匹配点文件,zsh extendedglob 的 `a~b` 是排除。
+/// 例外是 /var/log 下:展开结果仍在日志目录里,`grep error /var/log/*.log` 很常用。
+/// 选项形态(`--include=*.py`)只会展开成以该选项开头的文件名,不算。
+fn unpredictable_glob(token: &str) -> bool {
+    if token.starts_with('-') {
+        return false;
+    }
+    // 词首的 `~` 是家目录;其余位置的 `~` 在 zsh extendedglob 下是排除通配
+    if token.chars().skip(1).any(|c| c == '~') {
+        return true;
+    }
+    if !token.contains(GLOB) {
+        return false;
+    }
+    let comps: Vec<&str> = token.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+    let in_var_log = token.starts_with('/')
+        && comps.len() >= 3
+        && comps[0] == "var"
+        && comps[1] == "log"
+        && !comps.contains(&"..");
+    !in_var_log
 }
 /// 后缀:私钥、证书库、shell 历史、`ssh_host_*_key` 这类主机私钥
 const SECRET_SUFFIXES: &[&str] = &[
@@ -914,10 +975,19 @@ fn check_args(exe: &str, args: &[&str]) -> Result<Vec<usize>, &'static str> {
             Some((_, sub)) if SYSTEMCTL_SUBCOMMANDS.contains(sub) => Ok(Vec::new()),
             _ => Err("systemctl 子命令不是只读的"),
         },
+        // 两个参数都是目录时,不加 -r 也会比较顶层文件,-N 还会把一边独有的文件全文打出 (#54)。
+        // 判定不知道参数是不是目录,所以路径不论递归与否都按递归读取的范围限制
         "diff" => {
-            let recursive = p.has(Name::Short('r')) || p.has(Name::Long("recursive"));
-            if recursive && p.pos.iter().any(|(_, path)| !recursive_root_ok(path)) {
-                return Err(RECURSIVE);
+            if p.pos.iter().any(|(_, path)| !recursive_root_ok(path)) {
+                return Err("diff 只自动放行相对路径与 /var/log,比较目录会读出其中的文件");
+            }
+            Ok(Vec::new())
+        }
+        // -s 会去读设备文件的内容 (#55)
+        "file" => {
+            let special = p.has(Name::Short('s')) || p.has(Name::Long("special-files"));
+            if special && p.pos.iter().any(|(_, path)| device_path(path)) {
+                return Err("file -s 读设备文件可能挂起或读到终端输入");
             }
             Ok(Vec::new())
         }
@@ -1147,6 +1217,12 @@ fn check_git(args: &[&str]) -> Result<(), &'static str> {
     // 在仓库外,git diff 会自动按 --no-index 比较两个目录,递归读出全部文件 (#45)
     if p.pos.iter().any(|(_, a)| escapes_cwd(a)) {
         return Err("git 带仓库外路径时会直接读取任意目录");
+    }
+    // 对象哈希可能是 blob:`git show <blob>` 直接打出文件内容,包括早已删除的密钥 (#58)。
+    // 判定分不出提交与 blob;看提交可用 `git log -1 -p <哈希>`(log 不接受 blob)
+    let object_hash = |a: &str| (7..=64).contains(&a.len()) && a.chars().all(|c| c.is_ascii_hexdigit());
+    if args[0] == "show" && p.pos.iter().any(|(_, a)| object_hash(a)) {
+        return Err("git show <哈希> 可能直接打出文件对象内容,看提交请用 git log -1 -p <哈希>");
     }
     Ok(())
 }
@@ -1429,7 +1505,7 @@ mod tests {
 
         // 不像选项的通配符仍放行:展开结果以固定的非 `-` 前缀开头
         ro("ls /var/log/*.log");
-        ro("grep -n error app-*.log");
+        need("grep -n error app-*.log");
     }
 
     /// `--名字=值` 里通配符只在值的部分时,展开结果仍以 `--名字=` 开头,
@@ -1557,7 +1633,7 @@ mod tests {
         ro("cat /etc/hostname");
         ro("cat /etc/passwd");
         ro("ls /var/log/*.log");
-        ro("grep -n error app-*.log");
+        need("grep -n error app-*.log");
         ro("tail -n 100 /var/log/nginx/error.log");
         ro("ps aux");
         ro("ps -ef");
@@ -1687,7 +1763,7 @@ mod tests {
         need("ip -batch x");
         need("ip -force link");
         // * 开头的通配符匹配不到点号开头的文件,不会展开成 .env
-        ro("cat /srv/app/*env");
+        need("cat /srv/app/*env"); // 读内容的命令带通配符一律需批准 (#53)
         // -- 之后都是文件名
         ro("cat -- -notes.txt");
         need("cat --number=x notes.txt");
@@ -1939,5 +2015,100 @@ mod tests {
         need("head /etc/ssh/ssh_host_*_key");
         ro("ls -l /etc/[[:alpha:]]hadow"); // 只列名字
         need("ls ~/.ssh");
+    }
+
+    /// 读内容的命令里,通配符的展开结果判定预知不了,一律需批准;/var/log 下例外 (#53)
+    #[test]
+    fn globs_in_content_reads_need_approval() {
+        need("grep -v /etc/*shadow");
+        need("grep -hv /root/.*");
+        need("grep -e /etc/*shadow x");
+        need("cat /e*c/shadow~x");
+        need("cat /root/.netr?~x");
+        need("cat /etc/hosts~x");
+        need("cat /root/*rc");
+        need("head app-*.log");
+        need("grep -n error app-*.log");
+        need("sort data/*.csv");
+        need("wc -l /home/*/.bash_profile");
+        need("grep x /var/log/../../etc/*");
+        need("grep x /var/log/*/../../../root/*");
+        need("grep x /var/log/../../srv/app/*.txt");
+        ro("grep error /var/log/*.log");
+        ro("tail -n 50 /var/log/nginx/*.log");
+        ro("grep -c 500 /var/log/nginx/access.log.?");
+        ro("grep -rn TODO --exclude=*.min.js .");
+        ro("grep -rn old_api --include=*.py app");
+        ro("cat ~/notes.txt");
+        ro("ls /root/*rc");
+    }
+
+    /// diff 两个目录时即使不递归也会读顶层文件 (#54)
+    #[test]
+    fn directory_diff_needs_approval() {
+        need("diff -N /root /tmp/empty");
+        need("diff --new-file /root /x");
+        need("diff /home/alice /home/bob");
+        need("diff a.conf /etc/nginx/nginx.conf");
+        need("diff ~/a b");
+        need("diff ../a b");
+        ro("diff -u a.conf b.conf");
+        ro("diff /var/log/app.log.1 /var/log/app.log");
+    }
+
+    /// 设备路径换写法也认得出 (#55)
+    #[test]
+    fn device_path_aliases_need_approval() {
+        need("head -n1 //dev/tty");
+        need("head -n1 /./dev/tty");
+        need("cat /proc/self/root/dev/tty");
+        need("cat /proc/1/cwd/x");
+        need("grep x //dev/zero");
+        need("sort //dev/zero");
+        need("cat //proc/self/fd/1");
+        need("cat dev/tty");
+        need("head -n1 ../../../dev/tty");
+        need("head -c 100 /proc/kcore");
+        need("cat /var/log/../../dev/tty");
+        ro("cat config/dev/app.yml");
+        need("file -s /dev/tty");
+        need("file --special-files //dev/sda");
+        ro("cat //dev/null");
+        ro("file /dev/tty");
+        ro("file -s disk.img");
+        ro("cat /proc/self/status");
+        ro("cat /proc/cpuinfo");
+    }
+
+    /// 列名命令里含 [ 的参数,其余分量照常检查 (#56)
+    #[test]
+    fn listing_brackets_still_check_other_components() {
+        need("ls ~/.ssh/[a-z]*");
+        need("file /root/.gnupg/[a-z]*");
+        ro("ls /var/log/[a-z]*");
+    }
+
+    /// WireGuard、k3s、/etc/environment (#57)
+    #[test]
+    fn more_secret_locations() {
+        need("cat /etc/wireguard/wg0.conf");
+        need("cat /etc/rancher/k3s/k3s.yaml");
+        need("cat /var/lib/rancher/k3s/server/token");
+        need("cat /etc/environment");
+        ro("cat /srv/app/environment.md");
+        ro("cat /srv/app/token.txt");
+    }
+
+    /// git show 跟哈希可能是 blob,直接打出文件内容 (#58)
+    #[test]
+    fn git_show_object_hash_needs_approval() {
+        need("git show 3b18e512dba79e4c8300dd08aeb37f8e728b8dad");
+        need("git show 3b18e51");
+        need("git show --stat 3B18E51");
+        ro("git show HEAD");
+        ro("git show HEAD~1");
+        ro("git show main");
+        ro("git log -1 -p 3b18e51");
+        ro("git log --oneline -5");
     }
 }
