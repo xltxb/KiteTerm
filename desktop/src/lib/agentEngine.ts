@@ -269,13 +269,14 @@ export function createAgentEngine(deps: EngineDeps) {
       const task = taskOf(sessionId, runId);
       if (!task) return;
 
-      if (!deps.enabled()) return finish(sessionId, runId, DISABLED_REASON);
+      // 先看用户是否点过停止:同时关掉了 AI 时,结束原因仍是用户的停止 (#51)
       const stop = shouldStop({
         steps: task.steps.length,
         consecutiveFailures: task.consecutiveFailures,
         stopped: task.stopped,
       });
       if (stop) return finish(sessionId, runId, stop);
+      if (!deps.enabled()) return finish(sessionId, runId, DISABLED_REASON);
 
       let raw: string;
       try {
