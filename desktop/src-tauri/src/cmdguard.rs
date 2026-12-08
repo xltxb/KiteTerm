@@ -246,7 +246,7 @@ fn device_path(token: &str) -> bool {
         None => token,
     };
     let comps: Vec<&str> = value.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
-    let climbs = comps.contains(&"..");
+    let climbs = comps.iter().any(|c| climbs(c));
     if !value.starts_with('/') {
         // 当前目录可能就是 /:`dev/tty`、`../../dev/tty`
         return comps.first() == Some(&"dev") || (climbs && comps.contains(&"dev"));
@@ -254,12 +254,21 @@ fn device_path(token: &str) -> bool {
     match comps.as_slice() {
         ["dev", "null"] => false,
         ["dev", ..] => true,
-        // fd 指向终端;root / cwd 能绕回任意路径;kcore / mem 是内存
+        // fd 指向终端;root / cwd 能绕回任意路径;kcore / mem 是内存;
+        // kmsg 读一次就消费掉内核日志,之后一直阻塞 (#61)
         ["proc", rest @ ..] => rest
             .iter()
-            .any(|c| matches!(*c, "fd" | "fdinfo" | "root" | "cwd" | "kcore" | "mem")),
+            .any(|c| matches!(*c, "fd" | "fdinfo" | "root" | "cwd" | "kcore" | "mem" | "kmsg")),
+        // trace_pipe 同样阻塞并消费;initctl 是 FIFO
+        ["sys", "kernel", "tracing" | "debug", ..] | ["run", "initctl"] => true,
         _ => climbs && comps.contains(&"dev"),
     }
+}
+
+/// 可能就是 `..` 的路径分量:字面 `..`,或以 `.`、`[` 开头的通配符 ——
+/// sh(dash)与 bash 5.1 及更早版本里 `.?`、`.*` 会匹配到 `..` (#60)
+fn climbs(comp: &str) -> bool {
+    comp == ".." || (comp.contains(GLOB) && (comp.starts_with('.') || comp.starts_with('[')))
 }
 
 /// 读内容的命令里,展开结果判定预知不了的通配符 (#53)。
@@ -284,7 +293,7 @@ fn unpredictable_glob(token: &str) -> bool {
         && comps.len() >= 3
         && comps[0] == "var"
         && comps[1] == "log"
-        && !comps.contains(&"..");
+        && !comps.iter().any(|c| climbs(c));
     !in_var_log
 }
 /// 后缀:私钥、证书库、shell 历史、`ssh_host_*_key` 这类主机私钥
@@ -983,6 +992,17 @@ fn check_args(exe: &str, args: &[&str]) -> Result<Vec<usize>, &'static str> {
             }
             Ok(Vec::new())
         }
+        // 只读 journal 存放目录下的文件,不让 -D/--file 指到别处 (#63)
+        "journalctl" => {
+            let outside = p.opts.iter().any(|o| {
+                matches!(o.name, Name::Short('D') | Name::Long("directory" | "file"))
+                    && !o.value.is_some_and(in_journal_dir)
+            });
+            if outside {
+                return Err("journalctl -D/--file 只自动放行 /var/log/journal 与 /run/log/journal");
+            }
+            Ok(Vec::new())
+        }
         // -s 会去读设备文件的内容 (#55)
         "file" => {
             let special = p.has(Name::Short('s')) || p.has(Name::Long("special-files"));
@@ -1027,7 +1047,7 @@ const RECURSIVE: &str = "递归读取只自动放行相对路径与 /var/log,其
 /// 或 /var/log 下。其余绝对路径不论是 /root 还是 /etc/ssh、/var/www,
 /// 里面都可能有私钥、.env,按名字列不完 (#45)
 fn recursive_root_ok(path: &str) -> bool {
-    if path.starts_with('~') || path.split('/').any(|c| c == "..") {
+    if path.starts_with('~') || path.split('/').any(climbs) {
         return false;
     }
     if !path.starts_with('/') {
@@ -1037,9 +1057,17 @@ fn recursive_root_ok(path: &str) -> bool {
     norm.len() >= 2 && norm[0] == "var" && norm[1] == "log"
 }
 
+fn in_journal_dir(path: &str) -> bool {
+    let comps: Vec<&str> = path.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+    path.starts_with('/')
+        && !path.contains(GLOB)
+        && !comps.contains(&"..")
+        && (comps.starts_with(&["var", "log", "journal"]) || comps.starts_with(&["run", "log", "journal"]))
+}
+
 /// 绝对路径、家目录或往上跳出当前目录
 fn escapes_cwd(path: &str) -> bool {
-    path.starts_with('/') || path.starts_with('~') || path.split('/').any(|c| c == "..")
+    path.starts_with('/') || path.starts_with('~') || path.split('/').any(climbs)
 }
 
 /// find 的选项、条件与动作。没有 -exec/-execdir/-ok/-okdir(执行)、-delete、
@@ -1220,9 +1248,10 @@ fn check_git(args: &[&str]) -> Result<(), &'static str> {
     }
     // 对象哈希可能是 blob:`git show <blob>` 直接打出文件内容,包括早已删除的密钥 (#58)。
     // 判定分不出提交与 blob;看提交可用 `git log -1 -p <哈希>`(log 不接受 blob)
-    let object_hash = |a: &str| (7..=64).contains(&a.len()) && a.chars().all(|c| c.is_ascii_hexdigit());
-    if args[0] == "show" && p.pos.iter().any(|(_, a)| object_hash(a)) {
-        return Err("git show <哈希> 可能直接打出文件对象内容,看提交请用 git log -1 -p <哈希>");
+    // git 接受 4 位起的缩写;git diff 两个 blob 同样打出全文 (#62)
+    let object_hash = |a: &str| (4..=64).contains(&a.len()) && a.chars().all(|c| c.is_ascii_hexdigit());
+    if matches!(args[0], "show" | "diff") && p.pos.iter().any(|(_, a)| object_hash(a)) {
+        return Err("git show/diff <哈希> 可能直接打出文件对象内容,看提交请用 git log -1 -p <哈希>");
     }
     Ok(())
 }
@@ -2110,5 +2139,67 @@ mod tests {
         ro("git show main");
         ro("git log -1 -p 3b18e51");
         ro("git log --oneline -5");
+    }
+
+    /// `.?`、`.*` 在 sh / 较老的 bash 里能展开成 `..`,不能借 /var/log 例外跳出去 (#60)
+    #[test]
+    fn dot_globs_cannot_climb_out_of_var_log() {
+        need("grep -r . /var/log/.?/.?/root");
+        need("grep -r x /var/log/.*/.*/etc");
+        need("diff -r /var/log/.?/.?/root /var/log/x");
+        need("diff /var/log/.?/.?/root/a /var/log/.?/.?/root/b");
+        need("cat /var/log/.?/.?/root/*rc");
+        need("cat /var/log/.?/.?/etc/*.conf");
+        need("head -n1 /var/log/.?/.?/dev/tt?");
+        need("head -n1 /var/log/.?/.?/proc/self/fd/?");
+        need("file -s /var/log/.?/.?/dev/sd?");
+        need("file -s /var/log/[.][.]/[.][.]/dev/sd?");
+        need("grep -r x /var/log/[.][.]/[.][.]/root");
+        need("git diff .?/.?/a b");
+        need("diff -r .?/.?/root x");
+        ro("git diff -- src");
+        ro("grep error /var/log/*.log");
+        ro("grep -r error /var/log/nginx");
+        ro("tail -n 20 /var/log/nginx/*.log");
+    }
+
+    /// 读一次就消费掉、还会一直阻塞的内核接口 (#61)
+    #[test]
+    fn consuming_kernel_interfaces_need_approval() {
+        need("cat /proc/kmsg");
+        need("sha256sum /proc/kmsg");
+        need("cat /sys/kernel/tracing/trace_pipe");
+        need("cat /sys/kernel/debug/tracing/trace_pipe");
+        need("cat /run/initctl");
+        ro("cat /proc/loadavg");
+        ro("cat /sys/class/net/eth0/operstate");
+    }
+
+    /// 4 位起的短哈希同样是对象名,git diff 两个 blob 也会打出全文 (#62)
+    #[test]
+    fn short_hashes_and_blob_diffs_need_approval() {
+        need("git show e64d");
+        need("git show e64df");
+        need("git diff 45b983b e64df7d");
+        need("git diff --stat 45b9 e64d");
+        ro("git diff HEAD~1 HEAD");
+        ro("git diff main");
+        ro("git show HEAD");
+        ro("git log --raw -1");
+    }
+
+    /// journalctl 读别处的日志目录或文件 (#63)
+    #[test]
+    fn journalctl_paths_stay_in_journal_dirs() {
+        need("journalctl --file=/dev/tty");
+        need("journalctl -D /root");
+        need("journalctl --directory=/proc/self/root/root");
+        need("journalctl --file /tmp/x.journal");
+        need("journalctl -D /var/log/journal/../../../root");
+        need("journalctl -D /var/log/journal/.?/.?/.?/root");
+        need("journalctl -D var/log/journal");
+        ro("journalctl -D /var/log/journal -n 50");
+        ro("journalctl --directory=/run/log/journal -u sshd");
+        ro("journalctl --file=/var/log/journal/abc/system.journal -n 20");
     }
 }
