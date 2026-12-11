@@ -1,0 +1,308 @@
+//! `kite` 命令行。本步(#79)只有 `pair` 与 `status`;业务子命令在后续步骤加入。
+
+pub mod client;
+pub mod store;
+
+use std::io::Write;
+use std::path::PathBuf;
+
+pub use client::{CallError, Client};
+pub use store::TokenStore;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DEFAULT_PROFILE: &str = "default";
+pub const DEFAULT_NAME: &str = "kite 命令行";
+
+/// 退出码
+pub mod exit {
+    pub const OK: i32 = 0;
+    pub const USAGE: i32 = 64;
+    /// 尚未配对 / 令牌失效
+    pub const UNPAIRED: i32 = 2;
+    /// 连不上桌面端
+    pub const UNAVAILABLE: i32 = 3;
+    /// 配对被拒绝 / 超时 / 忙
+    pub const PAIR_FAILED: i32 = 4;
+    pub const OTHER: i32 = 1;
+}
+
+pub struct Ctx {
+    pub endpoint: PathBuf,
+    pub store: TokenStore,
+}
+
+impl Ctx {
+    /// 端点按平台规则推导(`KITE_BRIDGE` 可覆盖);令牌存储见 [`TokenStore::from_env`]
+    pub fn from_env() -> std::io::Result<Self> {
+        Ok(Self { endpoint: kite_bridge_proto::endpoint::default_endpoint()?, store: TokenStore::from_env()? })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    Pair { name: String, profile: String },
+    Status { profile: String },
+    Help,
+    Version,
+}
+
+/// 解析参数;出错返回给用户看的说明
+pub fn parse(args: &[String]) -> Result<Command, String> {
+    let Some(cmd) = args.first() else { return Ok(Command::Help) };
+    let allowed: &[&str] = match cmd.as_str() {
+        "help" | "-h" | "--help" => return Ok(Command::Help),
+        "--version" | "-V" | "version" => return Ok(Command::Version),
+        "pair" => &["--name", "--profile"],
+        "status" => &["--profile"],
+        other => return Err(format!("未知命令 {other}")),
+    };
+    let mut name = DEFAULT_NAME.to_string();
+    let mut profile = DEFAULT_PROFILE.to_string();
+    let mut it = args[1..].iter();
+    while let Some(arg) = it.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (arg.as_str(), None),
+        };
+        if !allowed.contains(&flag) {
+            return Err(format!("{cmd} 不支持参数 {arg}"));
+        }
+        let value = match inline {
+            Some(v) => v,
+            None => it.next().cloned().ok_or_else(|| format!("{flag} 需要一个值"))?,
+        };
+        match flag {
+            "--name" => name = value,
+            _ => profile = value,
+        }
+    }
+    if profile.is_empty()
+        || profile.len() > 64
+        || !profile.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!("配置名 {profile:?} 不合法:只能用字母、数字、- 和 _"));
+    }
+    Ok(match cmd.as_str() {
+        "pair" => Command::Pair { name, profile },
+        _ => Command::Status { profile },
+    })
+}
+
+pub const USAGE: &str = "用法:
+  kite pair [--name 名称] [--profile 配置名]   与 KiteTerm 配对(需在桌面端确认)
+  kite status [--profile 配置名]               检查与 KiteTerm 的连接
+  kite --version
+
+不同工具可用不同的 --profile 分别配对(默认 default),在 KiteTerm「设置 → 外部工具」里可单独撤销。";
+
+/// 执行一条命令,返回退出码
+pub async fn run(args: &[String], ctx: &Ctx, out: &mut (dyn Write + Send), err: &mut (dyn Write + Send)) -> i32 {
+    let cmd = match parse(args) {
+        Ok(c) => c,
+        Err(m) => {
+            let _ = writeln!(err, "kite: {m}\n\n{USAGE}");
+            return exit::USAGE;
+        }
+    };
+    match cmd {
+        Command::Help => {
+            let _ = writeln!(out, "{USAGE}");
+            exit::OK
+        }
+        Command::Version => {
+            let _ = writeln!(out, "kite {VERSION}(协议 {})", kite_bridge_proto::PROTOCOL);
+            exit::OK
+        }
+        Command::Pair { name, profile } => pair(ctx, &name, &profile, out, err).await,
+        Command::Status { profile } => status(ctx, &profile, out, err).await,
+    }
+}
+
+fn unavailable(ctx: &Ctx, err: &mut (dyn Write + Send), e: &std::io::Error) -> i32 {
+    let _ = writeln!(
+        err,
+        "kite: 无法连接 KiteTerm({}):{e}\n请确认 KiteTerm 正在运行,并已在「设置 → 外部工具」中打开本机接口。",
+        ctx.endpoint.display()
+    );
+    exit::UNAVAILABLE
+}
+
+fn profile_flag(profile: &str) -> String {
+    if profile == DEFAULT_PROFILE {
+        String::new()
+    } else {
+        format!(" --profile {profile}")
+    }
+}
+
+fn display_code(code: &str) -> String {
+    match code.char_indices().nth(3) {
+        Some((i, _)) => format!("{} {}", &code[..i], &code[i..]),
+        None => code.to_string(),
+    }
+}
+
+fn call_failed(err: &mut (dyn Write + Send), e: CallError) -> i32 {
+    use kite_bridge_proto::msg::kind;
+    match e {
+        CallError::Io(e) => {
+            let _ = writeln!(err, "kite: 与 KiteTerm 的连接中断:{e}");
+            exit::OTHER
+        }
+        CallError::Rpc(e) => {
+            let (msg, code) = match e.kind() {
+                kind::PAIR_REJECTED => ("配对请求被拒绝。".to_string(), exit::PAIR_FAILED),
+                kind::PAIR_TIMEOUT => ("没有在 KiteTerm 中确认,配对已取消。".to_string(), exit::PAIR_FAILED),
+                kind::PAIR_BUSY => (e.message.clone(), exit::PAIR_FAILED),
+                kind::UNAUTHORIZED => ("令牌无效或已被撤销,请重新运行 kite pair。".to_string(), exit::UNPAIRED),
+                _ => (e.message.clone(), exit::OTHER),
+            };
+            let _ = writeln!(err, "kite: {msg}");
+            code
+        }
+    }
+}
+
+async fn pair(ctx: &Ctx, name: &str, profile: &str, out: &mut (dyn Write + Send), err: &mut (dyn Write + Send)) -> i32 {
+    use kite_bridge_proto::msg::{PairRequestParams, PairRequestResult, PairWaitResult, M_PAIR_REQUEST, M_PAIR_WAIT};
+    let mut c = match Client::connect(&ctx.endpoint).await {
+        Ok(c) => c,
+        Err(e) => return unavailable(ctx, err, &e),
+    };
+    let params = PairRequestParams { name: name.into(), cli_version: VERSION.into(), protocol: kite_bridge_proto::PROTOCOL };
+    let started: PairRequestResult = match c.call(M_PAIR_REQUEST, json(&params)).await.map(from) {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return call_failed(err, CallError::Io(e)),
+        Err(e) => return call_failed(err, e),
+    };
+    let _ = writeln!(
+        out,
+        "请在 KiteTerm 中确认配对请求。\n比对码:{}(请确认与 KiteTerm 弹窗里显示的一致)",
+        display_code(&started.code)
+    );
+    let _ = out.flush();
+    let done: PairWaitResult = match c.call(M_PAIR_WAIT, serde_json::json!({ "pairingId": started.pairing_id })).await.map(from) {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return call_failed(err, CallError::Io(e)),
+        Err(e) => return call_failed(err, e),
+    };
+    if let Err(e) = ctx.store.set(profile, &done.token) {
+        let _ = writeln!(err, "kite: 配对成功,但保存令牌失败:{e}");
+        return exit::OTHER;
+    }
+    let _ = writeln!(out, "已配对。可以用 kite status{} 检查连接。", profile_flag(profile));
+    exit::OK
+}
+
+async fn status(ctx: &Ctx, profile: &str, out: &mut (dyn Write + Send), err: &mut (dyn Write + Send)) -> i32 {
+    use kite_bridge_proto::msg::{HelloParams, HelloResult, M_HELLO};
+    let token = match ctx.store.get(profile) {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            let _ = writeln!(err, "kite: 尚未配对,请先运行 kite pair{}", profile_flag(profile));
+            return exit::UNPAIRED;
+        }
+        Err(e) => {
+            let _ = writeln!(err, "kite: 读取令牌失败:{e}");
+            return exit::OTHER;
+        }
+    };
+    let mut c = match Client::connect(&ctx.endpoint).await {
+        Ok(c) => c,
+        Err(e) => return unavailable(ctx, err, &e),
+    };
+    let params = HelloParams { token, cli_version: VERSION.into(), protocol: kite_bridge_proto::PROTOCOL };
+    match c.call(M_HELLO, json(&params)).await.map(from::<HelloResult>) {
+        Ok(Ok(h)) => {
+            let _ = writeln!(out, "已连接 KiteTerm {}(客户端「{}」)", h.desktop_version, h.client_name);
+            exit::OK
+        }
+        Ok(Err(e)) => call_failed(err, CallError::Io(e)),
+        Err(e) => call_failed(err, e),
+    }
+}
+
+fn json<T: serde::Serialize>(v: &T) -> serde_json::Value {
+    serde_json::to_value(v).unwrap_or(serde_json::Value::Null)
+}
+
+fn from<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> std::io::Result<T> {
+    serde_json::from_value(v).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn a(s: &[&str]) -> Vec<String> {
+        s.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn 解析_pair_默认名称与配置名() {
+        assert_eq!(
+            parse(&a(&["pair"])),
+            Ok(Command::Pair { name: DEFAULT_NAME.into(), profile: DEFAULT_PROFILE.into() })
+        );
+        assert_eq!(
+            parse(&a(&["pair", "--name", "Claude Code", "--profile", "claude"])),
+            Ok(Command::Pair { name: "Claude Code".into(), profile: "claude".into() })
+        );
+        assert_eq!(
+            parse(&a(&["pair", "--name=Codex"])),
+            Ok(Command::Pair { name: "Codex".into(), profile: DEFAULT_PROFILE.into() })
+        );
+    }
+
+    #[test]
+    fn 解析_status_与帮助版本() {
+        assert_eq!(parse(&a(&["status"])), Ok(Command::Status { profile: DEFAULT_PROFILE.into() }));
+        assert_eq!(parse(&a(&["status", "--profile", "x"])), Ok(Command::Status { profile: "x".into() }));
+        assert_eq!(parse(&a(&[])), Ok(Command::Help));
+        assert_eq!(parse(&a(&["help"])), Ok(Command::Help));
+        assert_eq!(parse(&a(&["-h"])), Ok(Command::Help));
+        assert_eq!(parse(&a(&["--version"])), Ok(Command::Version));
+    }
+
+    #[test]
+    fn 解析错误给出说明() {
+        assert!(parse(&a(&["frobnicate"])).unwrap_err().contains("frobnicate"));
+        assert!(parse(&a(&["pair", "--name"])).unwrap_err().contains("--name"), "缺值");
+        assert!(parse(&a(&["pair", "--bogus"])).unwrap_err().contains("--bogus"));
+        assert!(parse(&a(&["status", "--name", "x"])).is_err(), "status 不接受 --name");
+        assert!(parse(&a(&["pair", "--profile", ""])).is_err(), "配置名不能为空");
+        assert!(parse(&a(&["pair", "--profile", "a/b"])).is_err(), "配置名只允许字母数字 - _");
+    }
+
+    #[tokio::test]
+    async fn 用法错误返回_64_并打印用法() {
+        let ctx = Ctx { endpoint: "/nonexistent/kite.sock".into(), store: TokenStore::file(std::env::temp_dir().join("kite-cli-usage")) };
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        assert_eq!(run(&a(&["nope"]), &ctx, &mut o, &mut e).await, exit::USAGE);
+        assert!(String::from_utf8(e).unwrap().contains("用法"));
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        assert_eq!(run(&a(&["--version"]), &ctx, &mut o, &mut e).await, exit::OK);
+        assert!(String::from_utf8(o).unwrap().contains(VERSION));
+    }
+
+    #[tokio::test]
+    async fn 未配对时_status_提示先配对() {
+        let dir = std::env::temp_dir().join(format!("kite-cli-unpaired-{}", std::process::id()));
+        let ctx = Ctx { endpoint: "/nonexistent/kite.sock".into(), store: TokenStore::file(dir) };
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        assert_eq!(run(&a(&["status"]), &ctx, &mut o, &mut e).await, exit::UNPAIRED);
+        assert!(String::from_utf8(e).unwrap().contains("kite pair"));
+    }
+
+    #[tokio::test]
+    async fn 连不上桌面端时提示打开本机接口() {
+        let dir = std::env::temp_dir().join(format!("kite-cli-down-{}", std::process::id()));
+        let ctx = Ctx { endpoint: dir.join("none.sock"), store: TokenStore::file(dir.clone()) };
+        ctx.store.set("default", "tok").unwrap();
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        assert_eq!(run(&a(&["status"]), &ctx, &mut o, &mut e).await, exit::UNAVAILABLE);
+        assert!(String::from_utf8(e).unwrap().contains("外部工具"));
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        assert_eq!(run(&a(&["pair"]), &ctx, &mut o, &mut e).await, exit::UNAVAILABLE);
+    }
+}

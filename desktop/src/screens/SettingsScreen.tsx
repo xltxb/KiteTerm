@@ -3,6 +3,7 @@ import { ScreenHeader, Segmented, Switch } from "@/components/ui";
 import { pickDirectory } from "@/lib/dialog";
 import { useFeaturesStore } from "@/stores/features";
 import { useUiStore } from "@/stores/ui";
+import { BridgeSection } from "./settings/BridgeSection";
 
 const BEHAVIORS = [
   { key: "restoreSessions" as const, label: "启动时恢复会话", desc: "重新打开上次的标签与工作目录" },
@@ -117,6 +118,8 @@ export function SettingsScreen() {
             </div>
           </div>
         </div>
+
+        <BridgeSection />
 
         <div className="card pad-band">
           <div className="settings-section-title">快捷键</div>

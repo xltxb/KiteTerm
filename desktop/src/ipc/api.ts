@@ -5,6 +5,8 @@ import type {
   AiProvider,
   AiSettings,
   AppSettings,
+  BridgeClient,
+  BridgeStatus,
   CertDnsRecord,
   CertInfo,
   CertProgress,
@@ -128,6 +130,20 @@ export interface KiteIpc {
   onZmodemPickDir(cb: (sessionId: string, defaultDir: string) => void): Unsubscribe;
   /** 拖文件到 SSH 终端:后端自动向远端敲 rz,并把这些文件作为发送列表(仿 Xshell) */
   zmodemDropUpload(sessionId: string, paths: string[]): Promise<void>;
+
+  // ---- 本机接口(kite 命令行 / MCP)#79 ----
+  bridgeStatus(): Promise<BridgeStatus>;
+  /** 本机总开关;默认关 */
+  bridgeSetEnabled(enabled: boolean): Promise<BridgeStatus>;
+  bridgeClients(): Promise<BridgeClient[]>;
+  /** 撤销后该客户端的令牌立即失效,现有连接立即断开 */
+  bridgeRevoke(id: string): Promise<boolean>;
+  bridgeRevokeAll(): Promise<void>;
+  /** 回应配对弹窗;请求已超时/取消时返回 false */
+  bridgePairRespond(id: string, approve: boolean): Promise<boolean>;
+  onBridgePairRequest(cb: (p: import("@/lib/bridgePair").PairPrompt) => void): Unsubscribe;
+  onBridgePairClosed(cb: (id: string) => void): Unsubscribe;
+  onBridgeClientsChanged(cb: () => void): Unsubscribe;
 
   // ---- recording ----
   startRecording(sessionId: string): Promise<void>;

@@ -138,6 +138,16 @@ export function createTauriIpc(): KiteIpc {
     agentReset: (sessionId) => invoke("agent_reset", { sessionId }),
     agentCheckShell: (sessionId) => invoke("agent_check_shell", { sessionId }),
 
+    bridgeStatus: () => invoke("bridge_status"),
+    bridgeSetEnabled: (enabled) => invoke("bridge_set_enabled", { enabled }),
+    bridgeClients: () => invoke("bridge_clients"),
+    bridgeRevoke: (id) => invoke("bridge_revoke", { id }),
+    bridgeRevokeAll: () => invoke("bridge_revoke_all"),
+    bridgePairRespond: (id, approve) => invoke("bridge_pair_respond", { id, approve }),
+    onBridgePairRequest: (cb) => sub("bridge://pair-request", cb),
+    onBridgePairClosed: (cb) => sub<string>("bridge://pair-closed", cb),
+    onBridgeClientsChanged: (cb) => sub<null>("bridge://clients-changed", () => cb()),
+
     restoreTargets: () => invoke("restore_targets"),
     appQuit: () => invoke("app_quit"),
     onCloseRequested: (cb) => sub<number>("app://close-requested", cb),
