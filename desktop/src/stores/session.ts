@@ -2,6 +2,8 @@ import { create, type StoreApi } from "zustand";
 import { Terminal } from "@xterm/xterm";
 import { ipc } from "@/ipc";
 import { mirrorTargets } from "@/lib/broadcast";
+import { analyzeInput, pasteConfirmText } from "@/lib/paste";
+import { clipboardAction } from "@/lib/terminalKeys";
 import { confirmAction, pickDirectory, pickFiles, showError } from "@/lib/dialog";
 import { looksLikeError } from "@/lib/errorDetect";
 import { looksLikeNaturalLanguage, stripPrompt } from "@/lib/nlDetect";
@@ -104,6 +106,8 @@ interface SessionState {
   wire: () => void;
 }
 
+const IS_MAC = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent);
+
 /** 为一条已由后端打开的会话创建 xterm、挂接输入与尺寸,并登记到 store */
 function attach(
   info: SessionInfo,
@@ -138,21 +142,32 @@ function attach(
         return; // 回车不下发,原文留在行内 —— 用户取消也不丢输入
       }
     }
-    // 粘贴护栏:多行粘贴(含换行的整块输入)需确认,防止误执行。
+    // 粘贴护栏:粘贴内容剔除控制字符;多行粘贴需确认,防止误执行 (#67)。
     // 确认框是异步的(见 lib/dialog.ts),所以要等确认后再下发,不能先写再问。
-    const isPaste = data.length > 1 && /[\r\n]/.test(data);
-    if (isPaste) {
-      const lines = data.split(/\r\n?|\n/).filter((l) => l.length > 0).length;
-      const preview = data.slice(0, 160).replace(/[\r\n]+/g, " ⏎ ");
-      void confirmAction(
-        `将粘贴 ${lines} 行内容到终端(可能立即执行):\n\n${preview}\n\n确认粘贴?`,
-        "确认粘贴",
-      ).then((ok) => {
-        if (ok) dispatch(data);
+    const input = analyzeInput(data);
+    if (input.kind === "paste") {
+      if (!input.multiline) return dispatch(input.data);
+      const targets = mirrorTargets(info.id, get().sessions, get().mirror).length;
+      void confirmAction(pasteConfirmText(input, targets), "确认粘贴").then((ok) => {
+        if (ok) dispatch(input.data);
       });
       return;
     }
     dispatch(data);
+  });
+  // Windows 上的复制粘贴快捷键 (#65)。复制直接写剪贴板;粘贴不拦默认行为,
+  // 让浏览器触发 paste 事件,由 xterm 照常处理并经过上面的粘贴护栏
+  term.attachCustomKeyEventHandler((ev) => {
+    const action = clipboardAction(ev, term.hasSelection(), IS_MAC);
+    if (!action) return true;
+    if (action === "copy" && ev.type === "keydown") {
+      ev.preventDefault();
+      const text = term.getSelection();
+      if (text) void navigator.clipboard.writeText(text).catch(() => {});
+      // 与 Windows Terminal 一致:Ctrl+C 复制后清掉选区,下一次 Ctrl+C 就是中断
+      if (!ev.shiftKey) term.clearSelection();
+    }
+    return false;
   });
   term.onResize(({ cols, rows }) => void ipc.resizeSession(info.id, cols, rows));
   terminals.set(info.id, term);
