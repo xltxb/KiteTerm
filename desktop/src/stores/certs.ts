@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { message as tauriMessage } from "@tauri-apps/plugin-dialog";
 import { ipc } from "@/ipc";
 import { showError } from "@/lib/dialog";
+import { copyLater } from "@/lib/clipboard";
 import type { CertDnsRecord, CertInfo, CertProgress, IssueRequest } from "@/types";
 
 /** 签发共 5 步(校验域名 → 完成挑战 → 申请证书 → 部署 → 重载服务),索引对应 CertProgress.step */
@@ -110,11 +111,11 @@ export const useCertsStore = create<CertsState>((set, get) => ({
   },
 
   downloadChain: async (id) => {
-    const pem = await ipc.certDownloadChain(id);
     // 应用侧尚未接入文件保存对话框(仅有 open/confirm/message 权限,无 save/fs 写入能力),
     // 这里退化为复制到剪贴板,与仓库内其他「复制」操作(如公钥、片段命令)保持一致体验。
+    // 点击时就发起写入,证书链随后再到;先 await 再写在 macOS 上会被拒 (#66)
     try {
-      await navigator.clipboard.writeText(pem);
+      await copyLater(ipc.certDownloadChain(id));
       await tauriMessage("证书链已复制到剪贴板", { title: "下载证书链", kind: "info" });
     } catch (e) {
       await showError(`下载证书链失败:${String(e)}`);

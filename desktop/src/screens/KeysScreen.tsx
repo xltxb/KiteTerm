@@ -4,7 +4,8 @@ import { Badge, Button, ScreenHeader, Segmented, TextInput } from "@/components/
 import { useDataStore } from "@/stores/data";
 import { useFeaturesStore } from "@/stores/features";
 import { ipc } from "@/ipc";
-import { confirmAction } from "@/lib/dialog";
+import { confirmAction, showError } from "@/lib/dialog";
+import { copyLater } from "@/lib/clipboard";
 
 function GenerateModal({ onClose }: { onClose: () => void }) {
   const generateKey = useDataStore((s) => s.generateKey);
@@ -101,8 +102,13 @@ export function KeysScreen() {
   const [copied, setCopied] = useState<string | null>(null);
 
   const copyPub = async (id: string) => {
-    const pub = await ipc.getPublicKey(id);
-    await navigator.clipboard.writeText(pub);
+    // 点击时就发起写入,公钥随后再到;先 await 再写在 macOS 上会被拒 (#66)
+    try {
+      await copyLater(ipc.getPublicKey(id));
+    } catch (e) {
+      await showError(`复制公钥失败:${String(e)}`);
+      return;
+    }
     setCopied(id);
     setTimeout(() => setCopied(null), 1500);
   };
