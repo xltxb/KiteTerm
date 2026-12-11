@@ -1115,10 +1115,31 @@
 /* ---- 监控页进程表 (#69) ---- */
 .proc-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .proc-table th { text-align: left; font-weight: 600; padding: 4px 6px; border-bottom: 1px solid var(--border-subtle); }
-.proc-table td { padding: 3px 6px; color: var(--text-muted); }
+.proc-table td { padding: 3px 6px; color: var(--text-muted); white-space: nowrap; }
 .proc-table tbody tr:hover td { background: var(--surface-sunken); }
 .proc-table .num { text-align: right; }
-.proc-table th:nth-child(1) { width: 64px; }
-.proc-table th:nth-child(2) { width: 84px; }
-.proc-table th:nth-child(3), .proc-table th:nth-child(4) { width: 58px; }
-.proc-table th:nth-child(5) { width: 86px; }
+.proc-table th:nth-child(1) { width: 52px; }
+.proc-table th:nth-child(2) { width: 72px; }
+.proc-table th:nth-child(3), .proc-table th:nth-child(4) { width: 50px; }
+.proc-table th:nth-child(5) { width: 92px; }
+.proc-table.compact th:nth-child(1) { width: auto; }
+.proc-table.compact th:nth-child(2), .proc-table.compact th:nth-child(3) { width: 52px; }
+
+/* ---- 终端右栏:文件 / 监控页签 (#70) ---- */
+.dock-crumbs { display: flex; flex-wrap: wrap; line-height: 1.6; }
+.dock-crumbs .sep { padding: 0 2px; }
+.dock-crumbs .clickable:hover { color: var(--accent-text); }
+.dock-files { flex: 1; min-height: 0; display: flex; flex-direction: column; margin: 0 -6px; }
+.dock-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  font-size: var(--ui-sm);
+  color: var(--text-muted);
+  cursor: default;
+}
+.dock-file.dir { cursor: pointer; }
+.dock-file .icon-btn { width: 22px; height: 22px; }

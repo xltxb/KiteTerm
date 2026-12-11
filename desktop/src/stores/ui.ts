@@ -4,6 +4,8 @@ import { retheme } from "@/stores/session";
 import { DEFAULT_SETTINGS, type AppSettings, type Screen } from "@/types";
 import { layoutForTier, tierOf, type WidthTier } from "@/lib/breakpoint";
 
+export type RightTab = "snip" | "files" | "mon" | "rec" | "ai";
+
 interface UiState {
   screen: Screen;
   paletteOpen: boolean;
@@ -11,7 +13,7 @@ interface UiState {
   rightPanelOpen: boolean;
   /** 上一次应用过的宽度档位 —— 只在跨档时自动调整,档内尊重用户的手动操作 */
   widthTier: WidthTier;
-  rightTab: "snip" | "rec" | "ai";
+  rightTab: RightTab;
   aiMode: "chat" | "agent";
   settings: AppSettings;
   go: (screen: Screen) => void;
@@ -19,7 +21,7 @@ interface UiState {
   toggleSidebar: () => void;
   toggleRightPanel: () => void;
   applyWidth: (width: number) => void;
-  setRightTab: (tab: "snip" | "rec" | "ai") => void;
+  setRightTab: (tab: RightTab) => void;
   setAiMode: (mode: "chat" | "agent") => void;
   setSettings: (patch: Partial<AppSettings>) => void;
   loadSettings: () => Promise<void>;

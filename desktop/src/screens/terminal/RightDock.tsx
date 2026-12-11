@@ -1,6 +1,8 @@
 import { useMemo, useState } from "react";
 import { Play } from "lucide-react";
 import { AiDock } from "@/components/AiDock";
+import { DockFiles } from "./DockFiles";
+import { DockMonitor } from "./DockMonitor";
 import { CastPlayer } from "@/components/CastPlayer";
 import { Switch } from "@/components/ui";
 import { fmtDuration } from "@/lib/format";
@@ -10,13 +12,16 @@ import { useSessionStore } from "@/stores/session";
 import { useUiStore } from "@/stores/ui";
 import type { Recording } from "@/types";
 
+// 右栏只有 284px,五个页签用短名
 const TABS = [
-  { key: "snip", label: "快捷片段" },
-  { key: "rec", label: "录制" },
-  { key: "ai", label: "AI 助手" },
+  { key: "snip", label: "片段", title: "快捷片段" },
+  { key: "files", label: "文件", title: "当前主机的远端文件" },
+  { key: "mon", label: "监控", title: "当前主机的资源占用" },
+  { key: "rec", label: "录制", title: "会话录制" },
+  { key: "ai", label: "AI", title: "AI 助手" },
 ] as const;
 
-/** 终端右栏:快捷片段 / 录制 / AI 助手三选一。 */
+/** 终端右栏:快捷片段 / 文件 / 监控 / 录制 / AI 助手五选一。 */
 export function RightDock() {
   const { rightTab, setRightTab } = useUiStore();
   const { snippets, recordings } = useDataStore();
@@ -43,6 +48,7 @@ export function RightDock() {
             key={t.key}
             className="dock-tab"
             data-active={tab === t.key ? "true" : "false"}
+            title={t.title}
             onClick={() => setRightTab(t.key)}
           >
             {t.label}
@@ -70,6 +76,9 @@ export function RightDock() {
           </div>
         </div>
       )}
+
+      {tab === "files" && <DockFiles />}
+      {tab === "mon" && <DockMonitor />}
 
       {tab === "rec" && (
         <div className="dock-list vscroll">
