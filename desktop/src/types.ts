@@ -1,5 +1,7 @@
 // 领域类型 — 与 src-tauri SQLite 模型及 IPC 契约一一对应(见《KiteTerm 产品与开发文档》3.3)
 
+import type { Proc } from "@/lib/procs";
+
 export type Screen =
   | "terminal"
   | "hosts"
@@ -168,6 +170,8 @@ export interface MonitorSample {
   load: string;
   netUp: string;
   netDown: string;
+  /** 占用最高的进程(按 CPU 降序);远端 ps 不可用时为空 */
+  procs: Proc[];
 }
 
 export interface SyncConfig {
