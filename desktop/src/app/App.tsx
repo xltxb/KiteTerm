@@ -100,6 +100,12 @@ export function App() {
     };
   }, [applyWidth]);
 
+  // 外部工具的 list_sessions 要标出「用户当前看着的标签」
+  const activeSessionId = useSessionStore((s) => s.activeId);
+  useEffect(() => {
+    void ipc.bridgeSetActiveSession(activeSessionId).catch(() => {});
+  }, [activeSessionId]);
+
   return (
     <div className="app-shell">
       <Sidebar />

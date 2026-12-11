@@ -1,7 +1,7 @@
 //! 功能开关:由管理平台下发,客户端缓存后据此决定哪些入口可见。
 //!
 //! 是否启用门禁由平台的部署配置 `KITE_FEATURE_GATING` 决定,随开关一起下发
-//! (`enforced` 字段)。总闸关闭时不做任何限制,各项功能(12 项)全部可用 ——
+//! (`enforced` 字段)。总闸关闭时不做任何限制,各项功能(13 项)全部可用 ——
 //! 平台此时只当账户与凭据的中枢,不管功能可见性。
 //!
 //! 取值顺序:
@@ -21,7 +21,7 @@ use crate::account::{client, platform_url};
 use crate::db::Db;
 use crate::error::{AppError, Result};
 
-const KV_CACHE: &str = "feature_flags";
+pub(crate) const KV_CACHE: &str = "feature_flags";
 
 fn default_pw_len() -> usize {
     8
@@ -55,6 +55,9 @@ pub struct Features {
     /// Agent 能执行命令,与「生成文本给人看」的三项性质不同,单独可禁
     #[serde(default = "default_true")]
     pub ai_agent: bool,
+    /// 本机接口(kite 命令行 / MCP)。与 `ai` 取与;旧平台不下发此项时按开处理
+    #[serde(default = "default_true")]
+    pub cli_bridge: bool,
     /// 安全策略:由服务端拦截,客户端只用来提示
     #[serde(default)]
     pub email_verify: bool,
@@ -89,6 +92,7 @@ impl Features {
             ai_diagnose: true,
             ai_summary: true,
             ai_agent: true,
+            cli_bridge: true,
             email_verify: false,
             totp_required: false,
             multi_device: true,
@@ -96,6 +100,13 @@ impl Features {
             password_rule: String::new(),
             known: false,
         }
+    }
+}
+
+impl Features {
+    /// 本机接口(kite 命令行 / MCP)是否放行:与 `ai` 取与
+    pub fn bridge_allowed(&self) -> bool {
+        self.ai && self.cli_bridge
     }
 }
 
@@ -125,4 +136,34 @@ pub async fn refresh(db: &Db) -> Result<Features> {
     flags.known = true;
     db.kv_set(KV_CACHE, &serde_json::to_string(&flags)?)?;
     Ok(flags)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::temp_dir;
+
+    #[test]
+    fn 兜底与旧平台缓存里_cli_bridge_都按开处理() {
+        assert!(Features::unknown().cli_bridge);
+        let db = Db::open(temp_dir("features")).unwrap();
+        // 旧平台下发的 JSON 没有 cliBridge 字段
+        db.kv_set(KV_CACHE, r#"{"registration":"open","enforced":true,"login":true,"sync":true,"ai":true}"#).unwrap();
+        let f = cached(&db);
+        assert!(f.cli_bridge && f.known);
+        db.kv_set(KV_CACHE, r#"{"registration":"open","enforced":true,"login":true,"sync":true,"ai":true,"cliBridge":false}"#)
+            .unwrap();
+        assert!(!cached(&db).cli_bridge);
+    }
+
+    #[test]
+    fn 本机接口要求_ai_与_cli_bridge_同时打开() {
+        let mut f = Features::unknown();
+        assert!(f.bridge_allowed());
+        f.cli_bridge = false;
+        assert!(!f.bridge_allowed());
+        f.cli_bridge = true;
+        f.ai = false;
+        assert!(!f.bridge_allowed());
+    }
 }

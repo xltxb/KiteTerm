@@ -144,6 +144,7 @@ export function createTauriIpc(): KiteIpc {
     bridgeRevoke: (id) => invoke("bridge_revoke", { id }),
     bridgeRevokeAll: () => invoke("bridge_revoke_all"),
     bridgePairRespond: (id, approve) => invoke("bridge_pair_respond", { id, approve }),
+    bridgeSetActiveSession: (id) => invoke("bridge_set_active_session", { id }),
     onBridgePairRequest: (cb) => sub("bridge://pair-request", cb),
     onBridgePairClosed: (cb) => sub<string>("bridge://pair-closed", cb),
     onBridgeClientsChanged: (cb) => sub<null>("bridge://clients-changed", () => cb()),

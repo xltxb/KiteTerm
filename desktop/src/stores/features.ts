@@ -16,6 +16,7 @@ const UNKNOWN: Features = {
   aiDiagnose: true,
   aiSummary: true,
   aiAgent: true,
+  cliBridge: true,
   emailVerify: false,
   totpRequired: false,
   multiDevice: true,
@@ -69,6 +70,7 @@ export type FeatureName =
   | "aiDiagnose"
   | "aiSummary"
   | "aiAgent"
+  | "cliBridge"
   | "emailVerify"
   | "totpRequired"
   | "multiDevice";
