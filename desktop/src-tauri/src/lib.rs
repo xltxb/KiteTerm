@@ -14,6 +14,7 @@ pub mod models;
 mod monitor;
 mod recorder;
 pub mod rewrap;
+mod remote_edit;
 mod sftp;
 pub mod ssh;
 #[cfg(test)]
@@ -114,6 +115,8 @@ pub fn run() {
             commands::agent_reset,
             commands::agent_check_shell,
             commands::sftp_list,
+            commands::sftp_read_text,
+            commands::sftp_write_text,
             commands::local_list,
             commands::local_home,
             commands::transfer_enqueue,

@@ -17,6 +17,8 @@ import type {
   IssueRequest,
   MonitorSample,
   Recording,
+  RemoteText,
+  SaveOutcome,
   SessionInfo,
   Snippet,
   SshKey,
@@ -97,6 +99,10 @@ export interface KiteIpc {
 
   // ---- sftp / transfer ----
   sftpList(sessionId: string, path: string): Promise<FileEntry[]>;
+  /** 远程编辑 (#71):读出 5 MB 以内的 UTF-8 文本 */
+  sftpReadText(sessionId: string, path: string): Promise<RemoteText>;
+  /** 写回;远端在编辑期间被改过且未 force 时返回 conflict,不写入 */
+  sftpWriteText(sessionId: string, path: string, content: string, expectedHash: string, force: boolean): Promise<SaveOutcome>;
   localList(path: string): Promise<FileEntry[]>;
   localHome(): Promise<string>;
   enqueueTransfer(req: {

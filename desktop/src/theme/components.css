@@ -1141,5 +1141,27 @@
   color: var(--text-muted);
   cursor: default;
 }
-.dock-file.dir { cursor: pointer; }
+.dock-file { cursor: pointer; }
 .dock-file .icon-btn { width: 22px; height: 22px; }
+
+/* ---- 远程编辑器 (#71) ---- */
+.remote-editor { width: min(1100px, 92vw); height: min(760px, 86vh); }
+.remote-editor .sheet-head { gap: 8px; }
+.remote-editor-bar { margin: 0; border-radius: 0; padding: 8px 16px; }
+.remote-editor-text {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  resize: none;
+  border: 0;
+  outline: none;
+  padding: 12px 16px;
+  background: var(--surface-sunken);
+  color: var(--text-strong);
+  font-size: 13px;
+  line-height: 1.55;
+  tab-size: 4;
+  white-space: pre;
+  overflow: auto;
+}
+.remote-editor-foot { padding: 10px 16px; }

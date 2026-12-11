@@ -312,6 +312,29 @@ pub async fn sftp_list(
 }
 
 #[tauri::command]
+pub async fn sftp_read_text(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> Result<crate::remote_edit::RemoteText> {
+    let sftp = sftp::open_sftp(&state.sessions, &session_id).await?;
+    crate::remote_edit::read_text(&sftp, &path).await
+}
+
+#[tauri::command]
+pub async fn sftp_write_text(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+    content: String,
+    expected_hash: String,
+    force: bool,
+) -> Result<crate::remote_edit::SaveOutcome> {
+    let sftp = sftp::open_sftp(&state.sessions, &session_id).await?;
+    crate::remote_edit::write_text(&sftp, &path, &content, &expected_hash, force).await
+}
+
+#[tauri::command]
 pub fn local_list(path: String) -> Result<Vec<FileEntry>> {
     sftp::local_list(&path)
 }

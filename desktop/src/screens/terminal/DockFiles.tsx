@@ -1,5 +1,6 @@
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { ArrowUp, Download, File, Folder, RefreshCw, Server, Upload } from "lucide-react";
+import { RemoteEditor } from "@/components/RemoteEditor";
 import { ipc } from "@/ipc";
 import { fmtBytes } from "@/lib/format";
 import { pickDirectory, pickFiles, showError } from "@/lib/dialog";
@@ -25,6 +26,7 @@ export function DockFiles() {
   const jobs = useTransferStore((s) => s.jobs);
   const initTransfers = useTransferStore((s) => s.init);
   const go = useUiStore((s) => s.go);
+  const [editing, setEditing] = useState<string | null>(null);
 
   useEffect(() => { void initTransfers(); }, [initTransfers]);
   // 第一次切到某个会话时列根目录
@@ -89,8 +91,10 @@ export function DockFiles() {
           <div
             key={f.name}
             className={f.isDir ? "dock-file dir hover-row" : "dock-file hover-row"}
-            onClick={f.isDir ? () => void browser.open(sid, joinRemote(v.path, f.name)) : undefined}
-            title={f.modified}
+            onClick={() =>
+              f.isDir ? void browser.open(sid, joinRemote(v.path, f.name)) : setEditing(joinRemote(v.path, f.name))
+            }
+            title={f.isDir ? f.modified : `点击编辑 · ${f.modified}`}
           >
             {f.isDir ? <Folder size={14} /> : <File size={14} />}
             <span className="grow ellipsis t-strong">{f.name}</span>
@@ -104,6 +108,17 @@ export function DockFiles() {
         ))}
         {v.loaded && !v.error && v.files.length === 0 && <div className="fs-xs t-faint">空目录</div>}
       </div>
+      {editing && (
+        <RemoteEditor
+          sessionId={sid}
+          hostName={target.hostName}
+          path={editing}
+          onClose={() => {
+            setEditing(null);
+            void browser.refresh(sid);
+          }}
+        />
+      )}
       <div className="link-more" onClick={() => go("transfer")}>
         {active ? `传输队列 · ${active} 个进行中 →` : "传输队列 →"}
       </div>

@@ -142,6 +142,18 @@ export interface FileEntry {
   modified: string;
 }
 
+/** 远程编辑读出的文本 (#71) */
+export interface RemoteText {
+  content: string;
+  size: number;
+  /** 打开时内容的 SHA-256,保存时据此判断远端有没有被改过 */
+  hash: string;
+}
+
+export type SaveOutcome =
+  | { kind: "saved"; hash: string; size: number }
+  | { kind: "conflict"; size: number };
+
 export type TransferState = "queued" | "running" | "done" | "failed";
 
 export interface TransferJob {

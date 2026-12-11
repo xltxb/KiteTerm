@@ -71,6 +71,9 @@ export function createTauriIpc(): KiteIpc {
     onSessionState: (cb) => sub<SessionInfo>("session://state", cb),
 
     sftpList: (sessionId, path) => invoke("sftp_list", { sessionId, path }),
+    sftpReadText: (sessionId, path) => invoke("sftp_read_text", { sessionId, path }),
+    sftpWriteText: (sessionId, path, content, expectedHash, force) =>
+      invoke("sftp_write_text", { sessionId, path, content, expectedHash, force }),
     localList: (path) => invoke("local_list", { path }),
     localHome: () => invoke("local_home"),
     enqueueTransfer: (req) => invoke("transfer_enqueue", { req }),

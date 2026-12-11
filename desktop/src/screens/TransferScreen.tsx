@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -13,6 +13,7 @@ import {
   Server,
   Upload,
 } from "lucide-react";
+import { RemoteEditor } from "@/components/RemoteEditor";
 import { Badge, Button, Progress } from "@/components/ui";
 import { ipc } from "@/ipc";
 import { fmtBytes } from "@/lib/format";
@@ -55,6 +56,7 @@ function FilePane({
   chooser,
   onSelect,
   onOpenDir,
+  onOpenFile,
   onClose,
 }: {
   title: string;
@@ -65,6 +67,8 @@ function FilePane({
   chooser: React.ReactNode;
   onSelect: (name: string | null) => void;
   onOpenDir: (name: string) => void;
+  /** 双击文件;远端一侧用来打开远程编辑器 */
+  onOpenFile?: (name: string) => void;
   onClose: () => void;
 }) {
   if (path === null) {
@@ -100,7 +104,7 @@ function FilePane({
             key={f.name}
             className="hover-row row gap-10 fs-md py-8 px-16 cursor-default"
             onClick={() => onSelect(f.name === selected ? null : f.name)}
-            onDoubleClick={() => f.isDir && onOpenDir(f.name)}
+            onDoubleClick={() => (f.isDir ? onOpenDir(f.name) : onOpenFile?.(f.name))}
             style={{ background: f.name === selected ? "var(--accent-subtle)" : undefined }}
           >
             {fileIcon(f)}
@@ -164,6 +168,7 @@ export function TransferScreen() {
   const sshSessions = sessions.filter((s) => s.kind === "ssh");
   const go = useUiStore((s) => s.go);
   const t = useTransferStore();
+  const [editing, setEditing] = useState<string | null>(null);
 
   // 只接事件与拉队列 —— 两端都等用户选
   useEffect(() => {
@@ -288,8 +293,20 @@ export function TransferScreen() {
           chooser={remoteChooser}
           onSelect={(n) => t.select("remote", n)}
           onOpenDir={(n) => void t.setRemotePath(joinPath(t.remotePath, n))}
+          onOpenFile={(n) => setEditing(joinPath(t.remotePath, n))}
           onClose={() => t.closePane("remote")}
         />
+        {editing && t.remoteSessionId && (
+          <RemoteEditor
+            sessionId={t.remoteSessionId}
+            hostName={remote?.hostName ?? "远端"}
+            path={editing}
+            onClose={() => {
+              setEditing(null);
+              void t.setRemotePath(t.remotePath);
+            }}
+          />
+        )}
       </div>
 
       <div className="card col fnone pad-card" style={{ maxHeight: 180 }}>
