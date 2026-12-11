@@ -50,8 +50,21 @@ rcgen = "0.14"
 x509-parser = "0.18"
 # ACME 吊销需要把证书构造成 CertificateDer(与 instant-acme 同源)
 rustls-pki-types = "1"
+# 本机桥(kite 命令行 / MCP)协议与端点
+kite-bridge-proto = { path = "crates/kite-bridge-proto" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# 端到端测试:用真的 kite 命令行库连桌面端的桥
+kite-cli = { path = "crates/kite-cli" }
 
 [profile.release]
 codegen-units = 1
 lto = true
 strip = true
+
+# 桌面端 + 本机协议 + kite 命令行共用一个 lock 与 target
+[workspace]
+members = [".", "crates/kite-bridge-proto", "crates/kite-cli"]

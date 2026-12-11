@@ -87,6 +87,9 @@ desktop/                    ── 客户端(macOS / Windows 桌面端)
     src/zmodem/             内置 ZMODEM 收发(rz/sz)状态机与帧编解码,含与真实 lrzsz 的互操作测试
     src/agent.rs            AI 分步执行:命令包装与退出码哨兵、单步等待状态机、输出清理
     src/cmdguard.rs         AI 分步执行的只读判定(自动执行的安全边界)
+    src/bridge/             本机接口(kite 命令行 / MCP):监听生命周期、配对与令牌、已配对客户端表
+    crates/kite-bridge-proto/  桌面端与 kite 共用的协议:消息、分帧、端点(Unix socket / 命名管道)
+    crates/kite-cli/        kite 命令行(pair / status)
     src/sftp.rs             SFTP 列目录 + 传输队列(进度事件、重试)
     src/forward.rs          L 本地转发 / D 动态 SOCKS5(实时流量统计)
     src/vault.rs            密钥生成(Ed25519/RSA4096)/导入/指纹,私钥经设备密钥加密落库
@@ -141,6 +144,16 @@ desktop/                    ── 客户端(macOS / Windows 桌面端)
   命令尾部挂带随机 nonce 的隐形哨兵取退出码;终端输出包进每轮随机界标的数据块再交给 AI,防 prompt 注入。
   闸门:连续失败 2 次或满 12 步交回给你;自动执行的步骤 30 秒超时,批准的步骤不限时,在终端按 Ctrl-C 可中断。
   目前仅支持 SSH 会话,且远端登录 shell 需为 bash、zsh、sh 等 POSIX 系(起任务前会检查) ✅
+- **外部工具(本地 CLI / MCP)**(设计见 `docs/design/2026-12-11-local-cli-mcp-design.md`,分 8 步落地,
+  当前完成第 1 步:传输、配对与令牌):
+  - 「设置 → 外部工具」里的**总开关默认关**,打开后才监听本机接口;关闭即停止监听并断开所有连接。
+  - 端点只对本机当前用户开放:macOS 为应用数据目录下 `bridge/kite.sock`(目录 0700、socket 0600,接入时再核对对端 uid);
+    Windows 为命名管道,只授权当前用户、拒绝远程客户端,并防止同名管道被抢先创建。
+  - 配对:在终端运行 `kite pair [--name 名称] [--profile 配置名]`,KiteTerm 弹窗显示同一个 6 位比对码,确认后才下发令牌。
+    同时只受理一个配对请求,60 秒无人处理自动拒绝,拒绝后 10 秒内的新请求直接拒。
+  - 桌面端只存令牌的 SHA-256,不进云同步;命令行把令牌存在钥匙串 / 凭据管理器(其他情况存 0600 文件,
+    `KITE_CLI_NO_KEYCHAIN=1` 可强制)。已配对的工具可逐个或全部撤销,撤销后立即断开。
+  - `kite status` 检查连接。查看主机、读屏、执行命令等功能在后续步骤加入。
 
 - **账户注册**:平台三档注册策略(开放 / 仅邀请码 / 关闭),邀请码支持次数上限、有效期、备注与停用;
   邮箱结构校验 + 口令强度规则(长度、字符种类、常见弱口令黑名单,前后端同规则)、确认密码与实时强度提示;
@@ -193,9 +206,11 @@ desktop/                    ── 客户端(macOS / Windows 桌面端)
 - 录制同步整文件读入内存单次 PUT,无分片
 
 前端用例:`pnpm test`,在 node 里直接跑 `desktop/src/lib` 等处的纯逻辑自检:白话识别、确认框、终端配色、
-失败输出识别、输入镜像、窗口宽度档位,以及 AI 分步执行的响应解析、闸门与循环引擎。
+失败输出识别、输入镜像、窗口宽度档位、外部工具配对弹窗,以及 AI 分步执行的响应解析、闸门与循环引擎。
 Rust 单测:`cargo test --manifest-path desktop/src-tauri/Cargo.toml --lib`(含 ZMODEM、端口转发、
 AI 分步执行哨兵与只读判定等;Linux 上需先装 GTK/WebKit 开发库)。
+本机接口的协议与 `kite` 命令行是同一 workspace 里的两个 crate,一起跑用 `--workspace`;
+端到端用例(真实 `kite pair` / `kite status` 连桌面端的桥)在 `--lib` 里。
 
 集成自检(`desktop/src-tauri/examples/`)。`ai_check` / `sync_check` 用独立临时目录,加
 `KITE_NO_KEYCHAIN=1` 跳过钥匙串授权框;`ssh_check` 读真实应用数据目录,必须与应用同一把

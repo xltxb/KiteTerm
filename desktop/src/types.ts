@@ -320,3 +320,21 @@ export const DEFAULT_SETTINGS: AppSettings = {
   naturalLanguageInput: true,
   downloadDir: "",
 };
+
+/** 本机接口(kite 命令行 / MCP)的监听状态 (#79) */
+export interface BridgeStatus {
+  enabled: boolean;
+  listening: boolean;
+  endpoint: string;
+  /** 启动监听失败的原因 */
+  error: string | null;
+}
+
+/** 已配对的外部工具 (#79) */
+export interface BridgeClient {
+  id: string;
+  name: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+  online: boolean;
+}

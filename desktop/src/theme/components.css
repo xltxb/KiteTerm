@@ -1165,3 +1165,14 @@
   overflow: auto;
 }
 .remote-editor-foot { padding: 10px 16px; }
+
+/* 本机工具配对弹窗 (#79) */
+.bridge-code { font-size: 28px; letter-spacing: 0.12em; color: var(--text-strong); margin: 2px 0 4px; }
+.bridge-notice {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: var(--z-modal);
+  cursor: pointer;
+  box-shadow: var(--shadow-xl);
+}

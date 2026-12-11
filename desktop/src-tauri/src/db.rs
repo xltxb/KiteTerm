@@ -145,6 +145,11 @@ impl Db {
                 lamport INTEGER NOT NULL, device_id TEXT NOT NULL, op TEXT NOT NULL,
                 PRIMARY KEY (entity, entity_id)
             );
+            -- 本机桥(kite 命令行 / MCP)已配对客户端:只存令牌哈希,不进云同步
+            CREATE TABLE IF NOT EXISTS bridge_clients (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT
+            );
             -- ACME 证书:domains 以 JSON 文本存取(仿 hosts.tags);account_key_enc/cert_pem/chain_pem 为敏感列
             CREATE TABLE IF NOT EXISTS certs (
                 id TEXT PRIMARY KEY, domains TEXT NOT NULL DEFAULT '[]',

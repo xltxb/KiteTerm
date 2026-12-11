@@ -2,6 +2,7 @@ pub mod account;
 mod acme;
 mod agent;
 pub mod ai;
+mod bridge;
 mod commands;
 mod cmdguard;
 pub mod db;
@@ -50,6 +51,12 @@ pub fn run() {
             let forwards = Arc::new(forward::ForwardManager::default());
             let monitor_state = Arc::new(monitor::MonitorState::default());
             let certs = Arc::new(acme::CertManager::default());
+            let bridge = bridge::BridgeService::new(
+                db.clone(),
+                Arc::new(bridge::commands::TauriUi(app.handle().clone())),
+                &app.package_info().version.to_string(),
+                None,
+            );
 
             // setup 运行在主线程(无 tokio 上下文),内部的 tokio::spawn 须进入
             // tauri 的 tokio runtime 后再调用
@@ -63,7 +70,13 @@ pub fn run() {
                     monitor_state.clone(),
                     certs.clone(),
                 );
+                let bridge = bridge.clone();
                 tauri::async_runtime::spawn(async move {
+                    // 本机接口:总开关默认关,打开过才会在启动时恢复监听
+                    let st = bridge.apply().await;
+                    if let Some(e) = st.error {
+                        eprintln!("[bridge] {e}");
+                    }
                     monitor::spawn_monitor_loop(app_handle.clone(), sessions.clone(), monitor_state);
                     ssh::spawn_latency_loop(app_handle.clone(), db.clone());
                     forward::spawn_restore_enabled(app_handle.clone(), db.clone(), vault.clone(), sessions.clone(), forwards);
@@ -71,6 +84,7 @@ pub fn run() {
                 });
             }
 
+            app.manage(bridge);
             app.manage(AppState {
                 db,
                 vault,
@@ -83,6 +97,12 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            bridge::commands::bridge_status,
+            bridge::commands::bridge_set_enabled,
+            bridge::commands::bridge_clients,
+            bridge::commands::bridge_revoke,
+            bridge::commands::bridge_revoke_all,
+            bridge::commands::bridge_pair_respond,
             commands::list_groups,
             commands::create_group,
             commands::rename_group,

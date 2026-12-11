@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { BridgePairDialog } from "@/components/BridgePairDialog";
 import { ipc } from "@/ipc";
 import { Sidebar } from "./Sidebar";
 import { CommandPalette } from "./CommandPalette";
@@ -118,6 +119,7 @@ export function App() {
         {screen === "settings" && <SettingsScreen />}
       </main>
       <CommandPalette />
+      <BridgePairDialog />
     </div>
   );
 }
