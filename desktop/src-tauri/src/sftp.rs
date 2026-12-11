@@ -24,7 +24,7 @@ impl Default for TransferManager {
     }
 }
 
-async fn open_sftp(manager: &SessionManager, session_id: &str) -> Result<SftpSession> {
+pub(crate) async fn open_sftp(manager: &SessionManager, session_id: &str) -> Result<SftpSession> {
     let handle = manager.get_handle(session_id)?;
     let channel = handle
         .channel_open_session()
