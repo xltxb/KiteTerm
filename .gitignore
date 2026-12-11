@@ -14,6 +14,8 @@ kite-server.db
 
 # 一次性设计产物
 design/
+# 设计文档入库(不受上面 design/ 规则影响)
+!docs/design/
 
 # 服务端发布产物
 server/dist/
