@@ -212,6 +212,21 @@ pub struct MonitorSample {
     pub load: String,
     pub net_up: String,
     pub net_down: String,
+    /// 占用最高的进程(按 CPU 降序);远端 ps 不可用时为空
+    pub procs: Vec<ProcInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcInfo {
+    pub pid: u32,
+    pub user: String,
+    /// busybox 的 ps 没有 %CPU / %MEM 列,此时为 None
+    pub cpu: Option<f32>,
+    pub mem: Option<f32>,
+    /// 运行时长,ps 的 etime 原样([[dd-]hh:]mm:ss);busybox 下为空
+    pub elapsed: String,
+    pub command: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

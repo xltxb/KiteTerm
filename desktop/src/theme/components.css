@@ -1111,3 +1111,14 @@
   color: var(--text-faint);
   border-color: var(--border-subtle);
 }
+
+/* ---- 监控页进程表 (#69) ---- */
+.proc-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.proc-table th { text-align: left; font-weight: 600; padding: 4px 6px; border-bottom: 1px solid var(--border-subtle); }
+.proc-table td { padding: 3px 6px; color: var(--text-muted); }
+.proc-table tbody tr:hover td { background: var(--surface-sunken); }
+.proc-table .num { text-align: right; }
+.proc-table th:nth-child(1) { width: 64px; }
+.proc-table th:nth-child(2) { width: 84px; }
+.proc-table th:nth-child(3), .proc-table th:nth-child(4) { width: 58px; }
+.proc-table th:nth-child(5) { width: 86px; }
