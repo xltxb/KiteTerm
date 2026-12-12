@@ -21,7 +21,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
-russh = "0.63"
 russh-sftp = "2"
 ssh-key = { version = "0.7.0-rc.11", features = ["getrandom"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
@@ -47,6 +46,13 @@ url = "2"
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
 zeroize = "1"
 whoami = "1"
+# 本机桥(kite 命令行 / MCP)协议与端点
+kite-bridge-proto = { path = "crates/kite-bridge-proto" }
+
+# 桌面专用依赖 (#105):移动端不做本地终端与 ACME,也就不必为 iOS / Android 交叉编译 aws-lc。
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+# 桌面保持 russh 默认加密后端(aws-lc-rs),协商结果不变
+russh = "0.63"
 # 本地终端的伪终端(macOS openpty / Windows ConPTY)
 portable-pty = "0.9"
 # ACME 证书签发
@@ -55,8 +61,10 @@ rcgen = "0.14"
 x509-parser = "0.18"
 # ACME 吊销需要把证书构造成 CertificateDer(与 instant-acme 同源)
 rustls-pki-types = "1"
-# 本机桥(kite 命令行 / MCP)协议与端点
-kite-bridge-proto = { path = "crates/kite-bridge-proto" }
+
+# 移动端:russh 改用 ring,免去 aws-lc 对 NDK / cmake 的依赖
+[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
+russh = { version = "0.63", default-features = false, features = ["flate2", "ring", "rsa"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

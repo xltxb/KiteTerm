@@ -1,0 +1,18 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "mobile",
+  "description": "KiteTerm 移动端能力 (#105):不含窗口拖动 / 光标等桌面专用权限",
+  "windows": [
+    "main"
+  ],
+  "platforms": [
+    "iOS",
+    "android"
+  ],
+  "permissions": [
+    "core:default",
+    "dialog:allow-confirm",
+    "dialog:allow-message",
+    "dialog:allow-open"
+  ]
+}
