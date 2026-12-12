@@ -63,7 +63,7 @@ impl<'a> HttpPlatform<'a> {
         }
         let resp = req.send().await.map_err(|e| AppError(format!("无法连接管理平台: {e}")))?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(AppError("LOGIN_REQUIRED: 登录已失效,请重新登录".into()));
+            return Err(crate::account::unauthorized(self.db, resp).await);
         }
         if !resp.status().is_success() {
             return Err(api_error(resp).await);
@@ -166,23 +166,23 @@ impl TeamPlatform for HttpPlatform<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use base64::Engine;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[derive(Debug, Clone)]
-    struct Req {
-        method: String,
-        path: String,
-        auth: String,
-        body: serde_json::Value,
+    pub(crate) struct Req {
+        pub(crate) method: String,
+        pub(crate) path: String,
+        pub(crate) auth: String,
+        pub(crate) body: serde_json::Value,
     }
 
-    type Handler = Arc<dyn Fn(&Req) -> (u16, String) + Send + Sync>;
+    pub(crate) type Handler = Arc<dyn Fn(&Req) -> (u16, String) + Send + Sync>;
 
-    async fn serve(h: Handler) -> (String, Arc<Mutex<Vec<Req>>>) {
+    pub(crate) async fn serve(h: Handler) -> (String, Arc<Mutex<Vec<Req>>>) {
         let log = Arc::new(Mutex::new(Vec::new()));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
@@ -245,7 +245,7 @@ mod tests {
         (format!("http://{addr}"), log)
     }
 
-    fn logged_in(name: &str) -> (Db, Vault) {
+    pub(crate) fn logged_in(name: &str) -> (Db, Vault) {
         let dir = std::env::temp_dir().join(format!("kite-team-platform/{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let db = Db::open(dir).unwrap();

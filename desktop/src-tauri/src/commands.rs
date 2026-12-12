@@ -698,6 +698,18 @@ pub async fn account_refresh(state: State<'_, AppState>) -> Result<crate::accoun
     crate::account::refresh(&state.db, &state.vault).await
 }
 
+// ---- 远程吊销设备 (#112) ----
+
+#[tauri::command]
+pub async fn devices_list(state: State<'_, AppState>) -> Result<Vec<crate::devices::PlatformDevice>> {
+    crate::devices::DevicesApi::new(&state.db, &state.vault).list().await
+}
+
+#[tauri::command]
+pub async fn devices_revoke(state: State<'_, AppState>, device_id: String) -> Result<()> {
+    crate::devices::DevicesApi::new(&state.db, &state.vault).revoke(&device_id).await
+}
+
 // ---- AI 助手 ----
 
 #[tauri::command]

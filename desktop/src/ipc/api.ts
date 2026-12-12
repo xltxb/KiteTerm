@@ -1,3 +1,4 @@
+import type { PlatformDevice } from "@/lib/devices";
 import type {
   AccountInfo,
   AgentStepResult,
@@ -255,6 +256,9 @@ export interface KiteIpc {
   accountTotpDisable(code: string): Promise<AccountInfo>;
   /** 向平台核对一次账户状态(GET /api/me);令牌失效抛 LOGIN_REQUIRED */
   accountRefresh(): Promise<AccountInfo>;
+  /** 登录过本账户的设备 (#112);旧平台抛 UNSUPPORTED */
+  devicesList(): Promise<PlatformDevice[]>;
+  devicesRevoke(deviceId: string): Promise<void>;
 
   // ---- settings ----
   getSettings(): Promise<AppSettings>;
