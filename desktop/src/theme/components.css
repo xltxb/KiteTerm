@@ -1192,3 +1192,100 @@
   overflow: auto;
   user-select: text;
 }
+
+/* ============================================================
+   手机宽度(compact,<768px)#108:侧栏换底部 Tab,屏幕内边距收窄
+   ============================================================ */
+.app-shell[data-compact="true"] { flex-direction: column; height: var(--app-h, 100dvh); }
+.bottom-tabs {
+  flex: none;
+  display: flex;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface-card);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.bottom-tab {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 8px 0 7px;
+  min-height: 52px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 11px;
+  font-weight: var(--weight-semibold);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.bottom-tab[data-active="true"] { color: var(--accent-text); }
+.app-shell[data-compact="true"] .screen { padding: 16px 16px 20px; }
+.app-shell[data-compact="true"] .screen-header { flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 16px; }
+.app-shell[data-compact="true"] .screen-header > .spacer { flex: 1 0 100%; }
+.app-shell[data-compact="true"] .screen-title { font-size: 24px; }
+.app-shell[data-compact="true"] .desk-only { display: none !important; }
+.app-shell[data-compact="true"] .screen-header > select,
+.app-shell[data-compact="true"] .screen-header > .search,
+.app-shell[data-compact="true"] .screen-header > input { flex: 1 1 140px; min-width: 0; width: auto !important; }
+.app-shell[data-compact="true"] .host-name-col { flex: 1; min-width: 0; width: auto !important; }
+.app-shell[data-compact="true"] .host-name-col > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-shell[data-compact="true"] .list-row { gap: 10px; padding-left: 12px; padding-right: 12px; }
+.me-switch { flex: none; padding: 12px 16px 0; }
+.me-switch .seg { width: 100%; }
+.me-switch .seg-item { flex: 1; text-align: center; }
+.app-shell[data-compact="true"] .grid-2,
+.app-shell[data-compact="true"] .grid-3 { grid-template-columns: minmax(0, 1fr); }
+.app-shell[data-compact="true"] .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.app-shell[data-compact="true"] .teams-layout { flex-direction: column; align-items: stretch !important; }
+.app-shell[data-compact="true"] .teams-layout > * { width: 100% !important; min-width: 0; }
+.app-shell[data-compact="true"] .member-row,
+.app-shell[data-compact="true"] .member-row .row { flex-wrap: wrap; }
+/* 终端:移动端隐藏本地终端、输入镜像、录制、AI、右栏开关(设计文档 MVP 隐藏项) */
+.app-shell[data-compact="true"] .tab-action,
+.app-shell[data-compact="true"] .ai-fab { display: none; }
+.app-shell[data-compact="true"] .tab { white-space: nowrap; max-width: 46vw; padding: 8px 10px; }
+.app-shell[data-compact="true"] .tab > span { overflow: hidden; text-overflow: ellipsis; }
+.app-shell[data-compact="true"] .statusbar { white-space: nowrap; overflow: hidden; gap: 10px; padding-left: 12px; padding-right: 12px; }
+/* 移动端终端按键栏 #109 */
+.key-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface-card);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.key-bar-keys { flex: 1; min-width: 0; display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; }
+.key-bar-keys::-webkit-scrollbar { display: none; }
+.key-btn {
+  flex: none;
+  min-width: 40px;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--surface-sunken);
+  color: var(--text-strong);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+.key-btn[data-mod="once"] { color: var(--accent-text); border-color: var(--accent); background: var(--accent-subtle); }
+.key-btn[data-mod="locked"] { color: var(--surface-page); border-color: var(--accent); background: var(--accent); }
+.key-page { min-width: 44px; }
+
+/* 手机切后台时的隐私遮罩 (#110):盖住终端与主机列表,系统后台快照里只剩品牌名 */
+.privacy-mask {
+  position: fixed; inset: 0; z-index: 9999;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--term-bg);
+  color: var(--text-faint); font-family: var(--font-mono, monospace); letter-spacing: 0.2em;
+}

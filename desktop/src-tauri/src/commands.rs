@@ -381,6 +381,12 @@ pub fn zmodem_drop_upload(state: State<AppState>, session_id: String, paths: Vec
     ssh::send_ctl(&state.sessions, &session_id, ssh::Ctl::DropUpload(files))
 }
 
+/// 回前台 / 网络切换 (#110):正在退避等待的会话立即重连;已连接的会话忽略
+#[tauri::command]
+pub fn session_reconnect_now(state: State<AppState>, id: String) -> Result<()> {
+    ssh::send_ctl(&state.sessions, &id, ssh::Ctl::ReconnectNow)
+}
+
 /// ZMODEM 取消:用户在传输浮条点取消,投递 Ctl::CancelTransfer 中止当前传输
 #[tauri::command]
 pub fn zmodem_cancel(state: State<AppState>, session_id: String) -> Result<()> {

@@ -1,8 +1,9 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { BridgePairDialog } from "@/components/BridgePairDialog";
 import { BridgeScreenDialog } from "@/components/BridgeScreenDialog";
 import { BridgeApprovalDialog } from "@/components/BridgeApprovalDialog";
 import { ipc } from "@/ipc";
+import { reconnectTargets, shouldMask } from "@/lib/lifecycle";
 import { Sidebar } from "./Sidebar";
 import { CommandPalette } from "./CommandPalette";
 import { TerminalScreen } from "@/screens/TerminalScreen";
@@ -23,9 +24,15 @@ import { useSyncStore } from "@/stores/sync";
 import { useUiStore } from "@/stores/ui";
 import { useTeamsStore } from "@/stores/teams";
 import { confirmAction } from "@/lib/dialog";
+import { mobileScreen } from "@/lib/mobileNav";
+import { BottomTabs } from "@/mobile/BottomTabs";
+import { MeSwitch } from "@/mobile/MeSwitch";
 
 export function App() {
-  const { screen, setPalette, loadSettings, go } = useUiStore();
+  const { screen: rawScreen, setPalette, loadSettings, go } = useUiStore();
+  const compact = useUiStore((s) => s.widthTier === "compact");
+  // 手机宽度下隐藏的屏(传输、转发、证书、密钥)回落到主机 (#108)
+  const screen = compact ? mobileScreen(rawScreen) : rawScreen;
   const load = useDataStore((s) => s.load);
   const loadSync = useSyncStore((s) => s.load);
   const loadFeatures = useFeaturesStore((s) => s.load);
@@ -112,6 +119,55 @@ export function App() {
     };
   }, [applyWidth]);
 
+  // 手机上软键盘弹出时 visual viewport 变矮、layout viewport 不变:按可见高度定外壳高度,
+  // 终端随之 fit,不被键盘盖住 (#109)
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!compact || !vv) return;
+    const apply = () => document.documentElement.style.setProperty("--app-h", `${Math.round(vv.height)}px`);
+    apply();
+    vv.addEventListener("resize", apply);
+    return () => {
+      vv.removeEventListener("resize", apply);
+      document.documentElement.style.removeProperty("--app-h");
+    };
+  }, [compact]);
+
+  // 回前台 / 网络恢复:正在退避等待的会话立即重连,不等退避 (#110)。
+  // 已连接的会话不动 —— 连接可能还活着,强行重连会杀掉远端正在跑的程序。
+  useEffect(() => {
+    const kick = () => {
+      if (document.visibilityState !== "visible") return;
+      for (const id of reconnectTargets(useSessionStore.getState().sessions)) {
+        void ipc.reconnectNow(id).catch(() => {});
+      }
+    };
+    document.addEventListener("visibilitychange", kick);
+    window.addEventListener("online", kick);
+    window.addEventListener("focus", kick);
+    return () => {
+      document.removeEventListener("visibilitychange", kick);
+      window.removeEventListener("online", kick);
+      window.removeEventListener("focus", kick);
+    };
+  }, []);
+
+  // 手机切后台 / 进多任务切换器时盖上遮罩,免得系统后台快照里留下终端内容 (#110)
+  const [masked, setMasked] = useState(false);
+  useEffect(() => {
+    if (!compact) { setMasked(false); return; }
+    // 焦点按事件记,不用 document.hasFocus():部分 WebView 在失焦事件里仍报告有焦点
+    let focused = true;
+    const update = (e: Event) => {
+      if (e.type === "blur" || e.type === "pagehide") focused = false;
+      if (e.type === "focus" || e.type === "pageshow") focused = true;
+      setMasked(shouldMask(true, document.visibilityState, focused));
+    };
+    const evs: [EventTarget, string][] = [[document, "visibilitychange"], [window, "blur"], [window, "focus"], [window, "pagehide"], [window, "pageshow"]];
+    for (const [t, e] of evs) t.addEventListener(e, update);
+    return () => { for (const [t, e] of evs) t.removeEventListener(e, update); };
+  }, [compact]);
+
   // 外部工具的 list_sessions 要标出「用户当前看着的标签」
   const activeSessionId = useSessionStore((s) => s.activeId);
   useEffect(() => {
@@ -119,13 +175,15 @@ export function App() {
   }, [activeSessionId]);
 
   return (
-    <div className="app-shell">
-      <Sidebar />
+    <div className="app-shell" data-compact={compact ? "true" : "false"}>
+      {masked && <div className="privacy-mask" aria-hidden="true">KiteTerm</div>}
+      {!compact && <Sidebar />}
       <main className="app-main">
         {/* 终端界面始终挂载,避免切屏丢失 xterm DOM;其余界面按需渲染 */}
         <div className="screen-slot" data-visible={screen === "terminal" ? "true" : "false"}>
           <TerminalScreen />
         </div>
+        {compact && (screen === "sync" || screen === "settings" || screen === "teams") && <MeSwitch />}
         {screen === "hosts" && <HostsScreen />}
         {screen === "transfer" && <TransferScreen />}
         {screen === "forwards" && <ForwardsScreen />}
@@ -137,6 +195,7 @@ export function App() {
         {screen === "teams" && <TeamsScreen />}
         {screen === "settings" && <SettingsScreen />}
       </main>
+      {compact && <BottomTabs />}
       <CommandPalette />
       <BridgePairDialog />
       <BridgeScreenDialog />

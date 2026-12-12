@@ -4,6 +4,7 @@ import { pickDirectory } from "@/lib/dialog";
 import { useFeaturesStore } from "@/stores/features";
 import { useUiStore } from "@/stores/ui";
 import { BridgeSection } from "./settings/BridgeSection";
+import { settingsSubset } from "@/lib/mobileView";
 
 const BEHAVIORS = [
   { key: "restoreSessions" as const, label: "启动时恢复会话", desc: "重新打开上次的标签与工作目录" },
@@ -31,9 +32,12 @@ const SHORTCUTS = [
 export function SettingsScreen() {
   const { settings, setSettings } = useUiStore();
   const aiOn = useFeaturesStore((s) => s.features.ai);
+  const compact = useUiStore((s) => s.widthTier === "compact");
+  // 手机只留主题、字号、自动重连 (#111)
+  const show = settingsSubset(compact, aiOn);
 
   const stepFont = (delta: number) =>
-    setSettings({ terminalFontSize: Math.max(11, Math.min(18, settings.terminalFontSize + delta)) });
+    setSettings({ terminalFontSize: Math.max(8, Math.min(24, settings.terminalFontSize + delta)) });
 
   return (
     <div className="screen vscroll">
@@ -50,13 +54,13 @@ export function SettingsScreen() {
               onChange={(theme) => setSettings({ theme })}
             />
           </div>
-          <div className="settings-row">
+          {show.fontFamily && <div className="settings-row">
             <span className="grow w-semi fs-md t-strong">终端字体</span>
             <span className="row gap-6 mono fs-sm t-muted r-md bd py-6 px-12">
               {settings.terminalFont}
               <ChevronDown size={13} />
             </span>
-          </div>
+          </div>}
           <div className="settings-row">
             <span className="grow w-semi fs-md t-strong">终端字号</span>
             <div className="row gap-10">
@@ -71,15 +75,15 @@ export function SettingsScreen() {
               </div>
             </div>
           </div>
-          <div className="settings-row">
+          {show.cursorBlink && <div className="settings-row">
             <span className="grow w-semi fs-md t-strong">光标闪烁</span>
             <Switch on={settings.cursorBlink} onChange={(on) => setSettings({ cursorBlink: on })} />
-          </div>
+          </div>}
         </div>
 
         <div className="card pad-band mb-16">
           <div className="settings-section-title">行为</div>
-          {BEHAVIORS.filter((b) => b.key !== "naturalLanguageInput" || aiOn).map((b) => (
+          {BEHAVIORS.filter((b) => show.behaviors.includes(b.key)).map((b) => (
             <div key={b.key} className="settings-row">
               <div className="grow lh-snug">
                 <div className="w-semi fs-md t-strong">{b.label}</div>
@@ -90,7 +94,7 @@ export function SettingsScreen() {
           ))}
         </div>
 
-        <div className="card pad-band mb-16">
+        {show.transfer && <div className="card pad-band mb-16">
           <div className="settings-section-title">传输</div>
           <div className="settings-row">
             <div className="grow lh-snug">
@@ -117,11 +121,11 @@ export function SettingsScreen() {
               </span>
             </div>
           </div>
-        </div>
+        </div>}
 
-        <BridgeSection />
+        {show.bridge && <BridgeSection />}
 
-        <div className="card pad-band">
+        {show.shortcuts && <div className="card pad-band">
           <div className="settings-section-title">快捷键</div>
           {SHORTCUTS.filter((s) => aiOn || !s.label.startsWith("AI")).map((s) => (
             <div key={s.label} className="settings-row">
@@ -129,7 +133,7 @@ export function SettingsScreen() {
               <span className="kbd">{s.keys}</span>
             </div>
           ))}
-        </div>
+        </div>}
       </div>
     </div>
   );

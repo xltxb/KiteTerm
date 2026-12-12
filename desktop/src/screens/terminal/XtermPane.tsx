@@ -3,6 +3,7 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { getTerminal } from "@/stores/session";
 import { useUiStore } from "@/stores/ui";
 import { ensureAddons, getAddons } from "./xterm";
+import { pinchFontSize } from "@/lib/mobileKeys";
 
 /** xterm 的挂载点。终端实例由 session store 持有,这里只负责接上 DOM 与尺寸。 */
 export function XtermPane({ sessionId }: { sessionId: string }) {
@@ -31,12 +32,42 @@ export function XtermPane({ sessionId }: { sessionId: string }) {
     } else if (term.element && term.element.parentElement !== el) {
       el.appendChild(term.element);
     }
+    // 移动端输入法:关掉自动大写 / 纠错 / 拼写检查,免得改写命令 (#109)
+    for (const [k, v] of [["autocapitalize", "off"], ["autocorrect", "off"], ["autocomplete", "off"], ["spellcheck", "false"]]) {
+      term.textarea?.setAttribute(k, v);
+    }
     addons.fit.fit();
     term.focus();
     const ro = new ResizeObserver(() => addons.fit.fit());
     ro.observe(el);
+    // 双指捏合缩放字号 (8~24)。缩放过程中只改字号预览,松手才写设置并 fit,
+    // 免得频繁 resize 远端 PTY
+    let pinch: { dist: number; font: number } | null = null;
+    const dist = (t: TouchList) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+    const onStart = (e: TouchEvent) => {
+      if (e.touches.length === 2) pinch = { dist: dist(e.touches), font: term.options.fontSize ?? 13 };
+    };
+    const onMove = (e: TouchEvent) => {
+      if (!pinch || e.touches.length !== 2) return;
+      e.preventDefault();
+      term.options.fontSize = pinchFontSize(pinch.font, dist(e.touches) / pinch.dist);
+    };
+    const onEnd = () => {
+      if (!pinch) return;
+      pinch = null;
+      useUiStore.getState().setSettings({ terminalFontSize: term.options.fontSize ?? 13 });
+      addons.fit.fit();
+    };
+    el.addEventListener("touchstart", onStart, { passive: true });
+    el.addEventListener("touchmove", onMove, { passive: false });
+    el.addEventListener("touchend", onEnd);
+    el.addEventListener("touchcancel", onEnd);
     return () => {
       ro.disconnect();
+      el.removeEventListener("touchstart", onStart);
+      el.removeEventListener("touchmove", onMove);
+      el.removeEventListener("touchend", onEnd);
+      el.removeEventListener("touchcancel", onEnd);
       // 切换会话时这个 div 会被 React 复用:不把旧实例的 DOM 摘掉,term.open 会把
       // 新画布追加到旧画布后面,旧的仍盖在上面 —— 表现为标签/状态栏是新会话、
       // 画面却还是上一个会话。实例本身留在注册表里,切回来时再挂回去,缓冲不丢。

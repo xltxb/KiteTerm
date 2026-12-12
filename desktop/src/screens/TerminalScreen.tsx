@@ -30,6 +30,7 @@ import { useAiFeature } from "@/stores/features";
 import { getTerminalContext, useSessionStore } from "@/stores/session";
 import { useUiStore } from "@/stores/ui";
 import { useBridgeReadStore } from "@/stores/bridgeRead";
+import { KeyBar } from "@/mobile/KeyBar";
 
 /** 标签上的连接状态点 */
 function stateDot(state: string): string {
@@ -42,6 +43,7 @@ export function TerminalScreen() {
   const { sessions, activeId, setActive, close, toggleRecording, openLocal, duplicate, mirror, toggleMirror } =
     useSessionStore();
   const { rightPanelOpen, toggleRightPanel, go } = useUiStore();
+  const compact = useUiStore((s) => s.widthTier === "compact");
   const [searchOpen, setSearchOpen] = useState(false);
   const [cmdBarOpen, setCmdBarOpen] = useState(false);
   const [, forceTick] = useState(0);
@@ -248,7 +250,7 @@ export function TerminalScreen() {
               <SquareTerminal size={40} strokeWidth={1.2} />
               <div className="fs-md">没有活跃会话 — 从主机列表连接,或按 ⌘K 快速搜索</div>
               <div className="row gap-8">
-                <Button variant="outline" size="sm" onClick={() => void openLocal()}>
+                <Button variant="outline" size="sm" className="desk-only" onClick={() => void openLocal()}>
                   打开本地终端
                 </Button>
                 <Button variant="primary" size="sm" onClick={() => go("hosts")}>
@@ -261,6 +263,7 @@ export function TerminalScreen() {
         {rightPanelOpen && <RightDock />}
       </div>
 
+      {compact && active && <KeyBar sessionId={active.id} />}
       <div className="statusbar">
         {active ? (
           <>
@@ -291,7 +294,7 @@ export function TerminalScreen() {
                     inline
                   />
                 </span>
-                <span>{active.cipher}</span>
+                <span className="desk-only">{active.cipher}</span>
               </>
             )}
             <span className="spacer" />
@@ -312,7 +315,7 @@ export function TerminalScreen() {
                 />
               </span>
             )}
-            <span>UTF-8</span>
+            <span className="desk-only">UTF-8</span>
             <span>
               {active.cols}×{active.rows}
             </span>

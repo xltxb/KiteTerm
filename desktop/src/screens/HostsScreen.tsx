@@ -89,13 +89,13 @@ export function HostsScreen() {
         <ScreenHeader eyebrow="HOSTS" title="主机" count={String(hosts.length)} screen="hosts">
           <SpaceFilter />
           <TextInput className="search" placeholder="搜索主机、标签…" value={query} onChange={(e) => setQuery(e.target.value)} />
-          <Button variant="outline" onClick={() => setShowGroups(true)}>
+          <Button variant="outline" className="desk-only" onClick={() => setShowGroups(true)}>
             <Folders size={14} />管理分组
           </Button>
-          <Button variant="outline" onClick={() => { go("terminal"); void openLocal(); }}>
+          <Button variant="outline" className="desk-only" onClick={() => { go("terminal"); void openLocal(); }}>
             <SquareTerminal size={14} />本地终端
           </Button>
-          <Button variant="primary" onClick={() => setShowNew(true)}>新建主机</Button>
+          <Button variant="primary" className="desk-only" onClick={() => setShowNew(true)}>新建主机</Button>
         </ScreenHeader>
 
         {sections.map((sec) => (

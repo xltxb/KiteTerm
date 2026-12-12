@@ -146,6 +146,7 @@ pub fn run() {
             commands::session_write,
             commands::session_resize,
             commands::session_close,
+            commands::session_reconnect_now,
             commands::agent_exec,
             commands::agent_cancel,
             commands::agent_reset,

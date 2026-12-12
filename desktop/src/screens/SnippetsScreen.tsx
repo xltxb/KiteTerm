@@ -9,6 +9,7 @@ import { confirmAction } from "@/lib/dialog";
 import { MoveSpaceButton, SpaceBadge, SpaceFilter } from "@/components/SpaceControls";
 import { useTeamsStore } from "@/stores/teams";
 import { filterBySpace, readonlyReason } from "@/lib/spaces";
+import { snippetTarget } from "@/lib/mobileView";
 
 function SnippetModal({ edit, onClose }: { edit?: Snippet; onClose: () => void }) {
   const saveSnippet = useDataStore((s) => s.saveSnippet);
@@ -54,6 +55,8 @@ export function SnippetsScreen() {
   const { snippets, bumpSnippet, deleteSnippet } = useDataStore();
   const runCommand = useSessionStore((s) => s.runCommand);
   const sessions = useSessionStore((s) => s.sessions);
+  const activeId = useSessionStore((s) => s.activeId);
+  const compact = useUiStore((s) => s.widthTier === "compact");
   const go = useUiStore((s) => s.go);
   const [query, setQuery] = useState("");
   const [showNew, setShowNew] = useState(false);
@@ -69,13 +72,14 @@ export function SnippetsScreen() {
   }, [snippets, query, spaceFilter]);
 
   const run = async (id: string, command: string) => {
-    await bumpSnippet(id);
-    if (sessions.length > 0) {
-      await runCommand(command);
-      go("terminal");
-    } else {
+    const target = snippetTarget(sessions, activeId);
+    if (target.kind === "connect") {
       go("hosts");
+      return;
     }
+    await bumpSnippet(id);
+    await runCommand(command, target.sessionId);
+    go("terminal");
   };
 
   return (
@@ -84,7 +88,7 @@ export function SnippetsScreen() {
         <ScreenHeader eyebrow="SNIPPETS" title="命令片段" screen="snippets">
           <SpaceFilter />
           <TextInput className="search" placeholder="搜索片段…" value={query} onChange={(e) => setQuery(e.target.value)} />
-          <Button variant="primary" onClick={() => setShowNew(true)}>新建片段</Button>
+          <Button variant="primary" className="desk-only" onClick={() => setShowNew(true)}>新建片段</Button>
         </ScreenHeader>
 
         <div className="grid-2">
@@ -96,6 +100,8 @@ export function SnippetsScreen() {
               <div className="row gap-8">
                 <span className="grow row gap-6 w-bold fs-md t-strong">{s.name}<SpaceBadge space={s.space} /></span>
                 <span className="fs-xs t-faint">用过 {s.useCount} 次</span>
+                {/* 移动端片段只读:编辑、删除、移动归属只在桌面 */}
+                <span className="row gap-8 desk-only">
                 <MoveSpaceButton entity="snippet" id={s.id} space={s.space} />
                 <div
                   className="icon-action sm"
@@ -113,6 +119,7 @@ export function SnippetsScreen() {
                 >
                   <Trash2 size={13} />
                 </div>
+                </span>
               </div>
               <div
                 className="mono fs-sm t-body r-md ellipsis lh-normal bg-sunken bd-subtle p-10"
@@ -132,7 +139,7 @@ export function SnippetsScreen() {
                 >
                   {copied === s.id ? "已复制 ✓" : "复制"}
                 </Button>
-                <Button variant="secondary" onClick={() => void run(s.id, s.command)}>运行</Button>
+                <Button variant="secondary" onClick={() => void run(s.id, s.command)}>{compact ? "发送" : "运行"}</Button>
               </div>
             </div>
             );

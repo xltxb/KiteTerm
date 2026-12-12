@@ -1,3 +1,4 @@
+import { applyMods, NO_MODS, type Mods } from "@/lib/mobileKeys";
 import { create, type StoreApi } from "zustand";
 import type { IdleProbe } from "@/lib/bridgeIdle";
 import { Terminal } from "@xterm/xterm";
@@ -113,6 +114,9 @@ interface SessionState {
   /** 输入镜像:开启后当前终端的每个按键同步下发到所有已连接的 SSH 会话 */
   mirror: boolean;
   toggleMirror: () => void;
+  /** 移动端按键栏的 Ctrl / Alt 粘滞状态 (#109);桌面上恒为 off */
+  mods: Mods;
+  setMods: (m: Mods) => void;
   close: (id: string) => Promise<void>;
   setActive: (id: string) => void;
   /** 往会话里写命令。传了 `sessionId` 就写进那个会话并切过去,否则写进当前活跃会话 */
@@ -145,8 +149,12 @@ function attach(
       void ipc.writeSession(target, data);
     }
   };
-  term.onData((data) => {
+  term.onData((raw) => {
     lastKeyAt.set(info.id, Date.now());
+    // 按键栏的 Ctrl / Alt 粘滞:软键盘打出的单个字符按修饰改写(c → ^C)
+    const modded = applyMods(raw, get().mods);
+    if (modded.mods !== get().mods) set({ mods: modded.mods });
+    const data = modded.data;
     // 用户按下回车即视为「开始一条新命令」,先清掉上一条残留的错误提示
     if (data === "\r") set({ errorHint: null });
     // 白话直连:光标行是自然语言而非命令时,拦下回车交给 AI
@@ -200,6 +208,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   errorHint: null,
   diagnoseEnabled: true,
   mirror: false,
+  mods: NO_MODS,
+  setMods: (m) => set({ mods: m }),
 
   setNlEnabled: (on) => set({ nlEnabled: on }),
   clearPendingAiInput: () => set({ pendingAiInput: null }),
