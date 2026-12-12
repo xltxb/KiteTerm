@@ -247,13 +247,26 @@ const BUSY_STALE: &str = "AGENT_BUSY_STALE: 上一步的命令可能还在终端
 /// - 迟到的哨兵到达(命令确实结束了)
 /// - 自动步骤遗留的残留遇到 Ctrl-C(白名单命令都会被 SIGINT 结束)
 /// - 用户确认终端已空闲(`reset`)
-#[derive(Default)]
 pub struct AgentGate {
     waiting: Option<Waiting>,
     stale: Option<Stale>,
+    /// 自动步骤等哨兵的上限,线上固定为 [`AUTO_STEP_TIMEOUT`];端到端测试缩短它
+    auto_timeout: std::time::Duration,
+}
+
+impl Default for AgentGate {
+    fn default() -> Self {
+        AgentGate { waiting: None, stale: None, auto_timeout: AUTO_STEP_TIMEOUT }
+    }
 }
 
 impl AgentGate {
+    /// 自动步骤的上限另设(端到端测试用,免得每个超时用例都等 30 秒)
+    #[cfg(test)]
+    pub fn with_auto_timeout(d: std::time::Duration) -> Self {
+        AgentGate { auto_timeout: d, ..Default::default() }
+    }
+
     /// 登记一步。返回 true 表示可以注入命令;返回 false 时已经通过 `reply` 回了错误,
     /// 调用方什么都不要发。
     pub fn begin(
@@ -275,7 +288,7 @@ impl AgentGate {
         self.waiting = Some(Waiting {
             probe: EndProbe::new(&nonce),
             reply,
-            deadline: auto.then(|| now + AUTO_STEP_TIMEOUT),
+            deadline: auto.then(|| now + self.auto_timeout),
             nonce,
             auto,
             step_id,

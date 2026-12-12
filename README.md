@@ -226,6 +226,9 @@ Rust 单测:`cargo test --manifest-path desktop/src-tauri/Cargo.toml --lib`(含 
 AI 分步执行哨兵与只读判定等;Linux 上需先装 GTK/WebKit 开发库)。
 本机接口的协议与 `kite` 命令行是同一 workspace 里的两个 crate,一起跑用 `--workspace`;
 端到端用例(真实 `kite pair` / `status` / `hosts` / `sessions` / `screen` 连桌面端的桥)在 `--lib` 里。
+AI 分步执行另有端到端用例(`ssh::agent_e2e`):进程内测试 SSH 服务端在伪终端里起真的 `/bin/sh`,
+验证注入 → 哨兵 → 退出码、注入前清掉半行输入、自动步骤超时转残留与迟到哨兵放行、Ctrl-C 中断与解除、
+停止后确认空闲;需要类 Unix 系统(用到 `/bin/sh` 与 `mkfifo`)。
 
 集成自检(`desktop/src-tauri/examples/`)。`ai_check` / `sync_check` 用独立临时目录,加
 `KITE_NO_KEYCHAIN=1` 跳过钥匙串授权框;`ssh_check` 读真实应用数据目录,必须与应用同一把
