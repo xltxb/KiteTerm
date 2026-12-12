@@ -488,6 +488,17 @@ pub fn team_list(state: State<AppState>) -> Result<Vec<crate::db::TeamRow>> {
     state.db.list_teams()
 }
 
+/// 各团队空间的分组,返回 [{space, id, name, sort}]
+#[tauri::command]
+pub fn team_groups(state: State<AppState>) -> Result<Vec<serde_json::Value>> {
+    Ok(state
+        .db
+        .list_team_groups()?
+        .into_iter()
+        .map(|(space, g)| serde_json::json!({ "space": space, "id": g.id, "name": g.name, "sort": g.sort }))
+        .collect())
+}
+
 /// 上次团队同步的错误 `[(tid, 错误)]`
 #[tauri::command]
 pub fn team_sync_errors(state: State<AppState>) -> Result<Vec<(String, String)>> {
@@ -517,6 +528,17 @@ pub async fn team_join(state: State<'_, AppState>, link: String) -> Result<crate
 #[tauri::command]
 pub async fn team_remove_member(state: State<'_, AppState>, tid: String, uid: String) -> Result<()> {
     sync::team_remove_member(&state.db, &state.vault, &tid, &uid).await
+}
+
+#[tauri::command]
+pub async fn team_roster(state: State<'_, AppState>, tid: String) -> Result<Vec<crate::team_sync::RosterEntry>> {
+    sync::team_roster(&state.db, &state.vault, &tid).await
+}
+
+/// 核对安全码后确认没有邀请证明的待确认成员
+#[tauri::command]
+pub async fn team_confirm_member(state: State<'_, AppState>, tid: String, uid: String, role: String) -> Result<()> {
+    sync::team_confirm_member(&state.db, &state.vault, &tid, &uid, &role).await
 }
 
 /// 身份指纹与本机固定值不一致的成员(红色告警)

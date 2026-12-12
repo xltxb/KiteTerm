@@ -595,27 +595,73 @@ async fn admit_pending(
         }) else {
             continue;
         };
-        let role = invite.role;
-        let path = envelope_path(tid, l.m.ver, &l.m.kid, &p.uid);
-        let env = seal_envelope(&l.key, l.m.ver, &l.m.kid, &p.uid, &pubk, &path, me.id, me.uid)?;
-        store
-            .put(&path, serde_json::to_vec(&env)?, PutCond::None)
-            .await
-            .map_err(|e| err(format!("写入团队信封失败: {e}")))?;
-        let member = Member { uid: p.uid.clone(), role, fp: pi.fp.clone(), verified: true };
-        let m = update_manifest(db, vault, store, platform, me, tid, |m| {
-            if m.members.iter().any(|x| *x == member) {
-                return false;
-            }
-            m.members.retain(|x| x.uid != member.uid);
-            m.members.push(member.clone());
-            true
-        })
-        .await?;
-        db.pin_set(tid, &p.uid, &pi.fp, true)?;
-        platform.activate(tid, &p.uid, m.ver).await?;
+        seal_and_add(db, vault, store, platform, me, tid, l, &p.uid, &pi.fp, &pubk, invite.role).await?;
     }
     Ok(())
+}
+
+/// 给成员写当前版本信封、加进名册、固定指纹,再通知平台激活
+#[allow(clippy::too_many_arguments)]
+async fn seal_and_add(
+    db: &Db,
+    vault: &Vault,
+    store: &impl ObjectStore,
+    platform: &impl TeamPlatform,
+    me: &Me<'_>,
+    tid: &str,
+    l: &Loaded,
+    uid: &str,
+    fp: &str,
+    pubk: &IdentityPub,
+    role: Role,
+) -> Result<()> {
+    let path = envelope_path(tid, l.m.ver, &l.m.kid, uid);
+    let env = seal_envelope(&l.key, l.m.ver, &l.m.kid, uid, pubk, &path, me.id, me.uid)?;
+    store
+        .put(&path, serde_json::to_vec(&env)?, PutCond::None)
+        .await
+        .map_err(|e| err(format!("写入团队信封失败: {e}")))?;
+    let member = Member { uid: uid.into(), role, fp: fp.into(), verified: true };
+    let m = update_manifest(db, vault, store, platform, me, tid, |m| {
+        if m.members.iter().any(|x| *x == member) {
+            return false;
+        }
+        m.members.retain(|x| x.uid != member.uid);
+        m.members.push(member.clone());
+        true
+    })
+    .await?;
+    db.pin_set(tid, uid, fp, true)?;
+    platform.activate(tid, uid, m.ver).await?;
+    Ok(())
+}
+
+/// 管理员当面 / 电话核对过安全码后,确认一位没有邀请证明的待确认成员
+#[allow(clippy::too_many_arguments)]
+pub async fn confirm_member(
+    db: &Db,
+    vault: &Vault,
+    store: &impl ObjectStore,
+    platform: &impl TeamPlatform,
+    me: &Me<'_>,
+    tid: &str,
+    uid: &str,
+    role: Role,
+) -> Result<()> {
+    let l = read_manifest(db, vault, store, platform, me, tid).await?.ok_or_else(|| err("读不到团队 manifest"))?;
+    if !l.m.members.iter().any(|m| m.uid == me.uid && m.role == Role::Admin) {
+        return Err(err("只有管理员能确认成员"));
+    }
+    let p = platform
+        .members(tid)
+        .await?
+        .into_iter()
+        .find(|p| p.uid == uid && p.status == "pending_key")
+        .ok_or_else(|| err("该用户不在待确认列表里"))?;
+    let ids = platform.identities(tid).await?;
+    let pi = ids.iter().find(|i| i.uid == uid && i.fp == p.fp).ok_or_else(|| err("平台上的身份与加入申请不符"))?;
+    let pubk = trusted(db, tid, pi)?.ok_or_else(|| err("该用户的身份指纹已变化"))?;
+    seal_and_add(db, vault, store, platform, me, tid, &l, uid, &pi.fp, &pubk, role).await
 }
 
 // ---------------------------------------------------------------- 移除与轮换
@@ -695,6 +741,72 @@ async fn rotate_if_needed(
         }
     }
     Err(err("团队轮换并发冲突重试仍失败"))
+}
+
+/// 团队页的一行成员
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RosterEntry {
+    pub uid: String,
+    /// admin | member | readonly | pending(已向平台申请加入、还没封装)
+    pub role: String,
+    pub fp: String,
+    /// 由平台公钥算出的安全码(当面 / 电话核对用);公钥解不开时为空
+    pub safety_code: String,
+    pub pending: bool,
+    /// 待确认成员是否带了邀请链接证明;没有的须人工核对安全码
+    pub has_proof: bool,
+    /// 平台上的身份指纹与本机固定值不一致
+    pub fp_changed: bool,
+}
+
+/// 成员列表:manifest 名册(密码学真相源)+ 平台上待确认的成员
+pub async fn roster(
+    db: &Db,
+    vault: &Vault,
+    store: &impl ObjectStore,
+    platform: &impl TeamPlatform,
+    me: &Me<'_>,
+    tid: &str,
+) -> Result<Vec<RosterEntry>> {
+    let l = read_manifest(db, vault, store, platform, me, tid).await?.ok_or_else(|| err("读不到团队 manifest"))?;
+    let alerts = fp_alerts(db, tid)?;
+    let ids = platform.identities(tid).await?;
+    let code = |uid: &str| {
+        ids.iter()
+            .find(|i| i.uid == uid)
+            .and_then(|i| i.decode())
+            .map(|p| crate::team_crypto::safety_code(&fingerprint(&p)))
+            .unwrap_or_default()
+    };
+    let mut out: Vec<RosterEntry> = l
+        .m
+        .members
+        .iter()
+        .map(|m| RosterEntry {
+            uid: m.uid.clone(),
+            role: role_str(m.role).into(),
+            fp: m.fp.clone(),
+            safety_code: code(&m.uid),
+            pending: false,
+            has_proof: false,
+            fp_changed: alerts.contains(&m.uid),
+        })
+        .collect();
+    for p in platform.members(tid).await? {
+        if p.status == "pending_key" && !out.iter().any(|e| e.uid == p.uid) {
+            out.push(RosterEntry {
+                safety_code: code(&p.uid),
+                uid: p.uid,
+                role: "pending".into(),
+                fp: p.fp,
+                pending: true,
+                has_proof: p.proof.is_some(),
+                fp_changed: false,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// 被移出团队后的本机清理(配合性,不是安全保证)
@@ -1813,5 +1925,90 @@ mod tests {
         let e = remove(&a, &store, &tid, &c.uid).await.unwrap_err();
         assert!(e.to_string().contains("指纹"), "{e}");
         assert_eq!(manifest_of(&a, &store, &tid).await.ver, 1);
+    }
+
+    #[tokio::test]
+    async fn 成员列表_含待确认与指纹变化() {
+        let store = MemStore::default();
+        let st = platform();
+        let a = user(&st, "ros-a", 1);
+        let b = user(&st, "ros-b", 2);
+        let tid = new_team(&a, &store).await;
+        let link = invite(&a, &store, &tid, Role::Readonly).await;
+        // 平台作恶:B 提交加入后不给证明(须人工核对)
+        join_team(&b.db, &b.plat, &b.me(), &link).await.unwrap();
+        st.lock().unwrap().members.get_mut(&tid).unwrap()[1].proof = None;
+        let r = roster(&a.db, &a.vault, &store, &a.plat, &a.me(), &tid).await.unwrap();
+        assert_eq!(r.len(), 2);
+        assert_eq!((r[0].uid.as_str(), r[0].role.as_str(), r[0].pending), (a.uid.as_str(), "admin", false));
+        assert_eq!((r[1].uid.as_str(), r[1].role.as_str(), r[1].pending, r[1].has_proof), (b.uid.as_str(), "pending", true, false));
+        assert_eq!(r[1].safety_code.len(), crate::team_crypto::safety_code(&fingerprint(&b.id.public())).len(), "带安全码供人工核对");
+        assert_eq!(r[0].safety_code, crate::team_crypto::safety_code(&fingerprint(&a.id.public())), "正式成员也带安全码");
+        // 平台上非待确认状态、又不在名册里的人(如已撤权)不列出
+        st.lock().unwrap().members.get_mut(&tid).unwrap().push(PlatformMember {
+            uid: "ghost".into(),
+            status: "removed".into(),
+            fp: "x".into(),
+            proof: None,
+        });
+        let r2 = roster(&a.db, &a.vault, &store, &a.plat, &a.me(), &tid).await.unwrap();
+        assert!(!r2.iter().any(|e| e.uid == "ghost"), "只列待确认的平台成员");
+        st.lock().unwrap().members.get_mut(&tid).unwrap().pop();
+        // 管理员核对后封装(带证明的路径)
+        st.lock().unwrap().members.get_mut(&tid).unwrap()[1].proof = Some(join_proof_for(&link, &b));
+        a.sync(&store, &tid).await.unwrap();
+        let r = roster(&a.db, &a.vault, &store, &a.plat, &a.me(), &tid).await.unwrap();
+        assert_eq!((r[1].role.as_str(), r[1].pending, r[1].fp_changed), ("readonly", false, false));
+        let evil = Identity::from_seed(&[77; 32]);
+        st.lock().unwrap().identities.insert(b.uid.clone(), PlatformIdentity::of(&b.uid, &evil));
+        let r = roster(&a.db, &a.vault, &store, &a.plat, &a.me(), &tid).await.unwrap();
+        assert!(r[1].fp_changed);
+    }
+
+    fn join_proof_for(link: &str, u: &User) -> String {
+        let (tid, _, secret, _) = parse_invite_link(link).unwrap();
+        join_proof(&secret, &tid, &u.uid, &u.me().fp())
+    }
+
+    #[tokio::test]
+    async fn 无证明的加入者_管理员核对安全码后确认() {
+        let store = MemStore::default();
+        let st = platform();
+        let a = user(&st, "conf-a", 1);
+        let b = user(&st, "conf-b", 2);
+        let c = user(&st, "conf-c", 3);
+        let tid = new_team(&a, &store).await;
+        let link = invite(&a, &store, &tid, Role::Member).await;
+        join_team(&b.db, &b.plat, &b.me(), &link).await.unwrap();
+        st.lock().unwrap().members.get_mut(&tid).unwrap()[1].proof = None;
+        a.sync(&store, &tid).await.unwrap();
+        b.sync(&store, &tid).await.unwrap();
+        assert_eq!(b.db.get_team(&tid).unwrap().unwrap().status, "pending_key", "没有证明不自动封装");
+        let e = confirm_member(&b.db, &b.vault, &store, &b.plat, &b.me(), &tid, &a.uid, Role::Member).await.unwrap_err();
+        assert!(e.to_string().contains("管理员") || e.to_string().contains("manifest"), "{e}");
+        let e = confirm_member(&a.db, &a.vault, &store, &a.plat, &a.me(), &tid, &c.uid, Role::Member).await.unwrap_err();
+        assert!(e.to_string().contains("待确认"), "不在待确认列表里的人不能确认: {e}");
+        // 已是正式成员的 D:不是管理员,不能确认别人;自己也不在待确认列表里
+        let d = user(&st, "conf-d", 4);
+        join_team(&d.db, &d.plat, &d.me(), &link).await.unwrap();
+        a.sync(&store, &tid).await.unwrap();
+        d.sync(&store, &tid).await.unwrap();
+        assert_eq!(d.db.get_team(&tid).unwrap().unwrap().status, "active");
+        let e = confirm_member(&d.db, &d.vault, &store, &d.plat, &d.me(), &tid, &b.uid, Role::Member).await.unwrap_err();
+        assert!(e.to_string().contains("管理员"), "普通成员不能确认: {e}");
+        let e = confirm_member(&a.db, &a.vault, &store, &a.plat, &a.me(), &tid, &d.uid, Role::Admin).await.unwrap_err();
+        assert!(e.to_string().contains("待确认"), "正式成员不能借确认改角色: {e}");
+        // 平台把 B 的身份换掉,与加入申请里的指纹不符时拒绝
+        let real = st.lock().unwrap().identities.get(&b.uid).cloned().unwrap();
+        let evil = Identity::from_seed(&[78; 32]);
+        st.lock().unwrap().identities.insert(b.uid.clone(), PlatformIdentity::of(&b.uid, &evil));
+        let e = confirm_member(&a.db, &a.vault, &store, &a.plat, &a.me(), &tid, &b.uid, Role::Readonly).await.unwrap_err();
+        assert!(e.to_string().contains("不符"), "身份与申请不符: {e}");
+        st.lock().unwrap().identities.insert(b.uid.clone(), real);
+        confirm_member(&a.db, &a.vault, &store, &a.plat, &a.me(), &tid, &b.uid, Role::Readonly).await.unwrap();
+        b.sync(&store, &tid).await.unwrap();
+        let row = b.db.get_team(&tid).unwrap().unwrap();
+        assert_eq!((row.status.as_str(), row.role.as_str()), ("active", "readonly"));
+        assert_eq!(a.db.pin_get(&tid, &b.uid).unwrap(), Some((b.me().fp(), true)), "人工核对过的记为已验证");
     }
 }

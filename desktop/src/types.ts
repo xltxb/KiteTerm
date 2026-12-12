@@ -12,6 +12,7 @@ export type Screen =
   | "keys"
   | "snippets"
   | "sync"
+  | "teams"
   | "settings";
 
 export interface HostGroup {
@@ -32,6 +33,8 @@ export interface Host {
   lastConnectedAt: string | null;
   /** 实时延迟(ms),由后端探测事件更新;null = 未知 */
   latencyMs: number | null;
+  /** 所属空间:personal 或 team:{tid}(旧后端没有此字段,按个人处理) */
+  space?: string;
 }
 
 export interface SshKey {
@@ -44,6 +47,7 @@ export interface SshKey {
   createdAt: string;
   /** 使用该密钥的主机数(派生字段) */
   usedByHosts: number;
+  space?: string;
 }
 
 export interface Snippet {
@@ -53,6 +57,7 @@ export interface Snippet {
   tags: string[];
   useCount: number;
   updatedAt: string;
+  space?: string;
 }
 
 export type ForwardType = "L" | "R" | "D";
@@ -289,6 +294,20 @@ export interface SyncStatus {
   /** 本机 device_id(后端直给)。devices 来自桶内 manifest,首次同步成功前不含本机 */
   deviceId: string;
   devices: SyncDevice[];
+}
+
+/** 团队页的一行成员 */
+export interface TeamMember {
+  uid: string;
+  /** pending:已申请加入、等待管理员确认 */
+  role: "admin" | "member" | "readonly" | "pending";
+  fp: string;
+  safetyCode: string;
+  pending: boolean;
+  /** 带了邀请链接证明(管理员同步时自动确认);没有的须人工核对安全码 */
+  hasProof: boolean;
+  /** 平台上的身份指纹与本机记录的不一致 */
+  fpChanged: boolean;
 }
 
 export interface IdentityInfo {

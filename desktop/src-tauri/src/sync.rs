@@ -861,14 +861,35 @@ pub async fn team_create(db: &Db, vault: &Vault, name: &str) -> Result<crate::db
     db.get_team(&tid)?.ok_or_else(|| AppError("团队建好后本机读不到".into()))
 }
 
-pub async fn team_invite(db: &Db, vault: &Vault, tid: &str, role: &str) -> Result<String> {
+fn parse_role(role: &str) -> Result<crate::team_crypto::Role> {
     use crate::team_crypto::Role;
-    let role = match role {
+    Ok(match role {
         "admin" => Role::Admin,
         "member" => Role::Member,
         "readonly" => Role::Readonly,
         _ => return Err(AppError(format!("未知角色: {role}"))),
-    };
+    })
+}
+
+pub async fn team_roster(db: &Db, vault: &Vault, tid: &str) -> Result<Vec<crate::team_sync::RosterEntry>> {
+    let (uid, id) = team_me(db, vault)?;
+    let platform = crate::team_platform::HttpPlatform::new(db, vault);
+    let store = team_store(&platform, tid).await?;
+    let me = crate::team_sync::Me { uid: &uid, id: &id };
+    crate::team_sync::roster(db, vault, &store, &platform, &me, tid).await
+}
+
+pub async fn team_confirm_member(db: &Db, vault: &Vault, tid: &str, uid: &str, role: &str) -> Result<()> {
+    let role = parse_role(role)?;
+    let (me_uid, id) = team_me(db, vault)?;
+    let platform = crate::team_platform::HttpPlatform::new(db, vault);
+    let store = team_store(&platform, tid).await?;
+    let me = crate::team_sync::Me { uid: &me_uid, id: &id };
+    crate::team_sync::confirm_member(db, vault, &store, &platform, &me, tid, uid, role).await
+}
+
+pub async fn team_invite(db: &Db, vault: &Vault, tid: &str, role: &str) -> Result<String> {
+    let role = parse_role(role)?;
     let (uid, id) = team_me(db, vault)?;
     let platform = crate::team_platform::HttpPlatform::new(db, vault);
     let store = team_store(&platform, tid).await?;

@@ -368,6 +368,16 @@ impl Db {
         Ok(rows)
     }
 
+    /// 各团队空间的分组 (space, 分组);主机页按空间分节时用
+    pub fn list_team_groups(&self) -> Result<Vec<(String, HostGroup)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT space, id, name, sort FROM groups WHERE space != 'personal' ORDER BY sort")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, HostGroup { id: r.get(1)?, name: r.get(2)?, sort: r.get(3)? })))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// 新建分组(同名幂等)。同步用分组名做 entity_id,跨设备天然一致。
     pub fn create_group(&self, name: &str) -> Result<HostGroup> {
         let name = name.trim();
@@ -2220,6 +2230,17 @@ mod team_space_tests {
         assert!(db.oplog_after_in(T, 0).unwrap().is_empty(), "团队 oplog 清掉");
         assert!(!db.oplog_after_in(PERSONAL, 0).unwrap().is_empty(), "个人 oplog 不动");
         assert!(db.purge_space(PERSONAL).is_err(), "不能清空个人空间");
+    }
+
+    #[test]
+    fn 团队分组单独列出() {
+        let db = db("team-groups");
+        team(&db, "member");
+        let g = db.group_by_name_or_create_in(T, "生产").unwrap();
+        assert!(db.list_groups().unwrap().iter().all(|x| x.id != g), "个人分组列表不含团队分组");
+        let tg = db.list_team_groups().unwrap();
+        assert_eq!(tg.len(), 1);
+        assert_eq!((tg[0].0.as_str(), tg[0].1.id.as_str(), tg[0].1.name.as_str()), (T, g.as_str(), "生产"));
     }
 
     #[test]

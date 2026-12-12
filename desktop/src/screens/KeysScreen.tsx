@@ -1,6 +1,9 @@
 import { useState } from "react";
 import { KeyRound, Lock, ShieldCheck, Trash2 } from "lucide-react";
 import { Badge, Button, ScreenHeader, Segmented, TextInput } from "@/components/ui";
+import { MoveSpaceButton, SpaceBadge, SpaceFilter } from "@/components/SpaceControls";
+import { useTeamsStore } from "@/stores/teams";
+import { filterBySpace, readonlyReason } from "@/lib/spaces";
 import { useDataStore } from "@/stores/data";
 import { useFeaturesStore } from "@/stores/features";
 import { ipc } from "@/ipc";
@@ -101,6 +104,9 @@ export function KeysScreen() {
   const [showImport, setShowImport] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
 
+  const { teams, filter: spaceFilter } = useTeamsStore();
+  const shown = filterBySpace(keys, spaceFilter);
+
   const copyPub = async (id: string) => {
     // 点击时就发起写入,公钥随后再到;先 await 再写在 macOS 上会被拒 (#66)
     try {
@@ -117,6 +123,7 @@ export function KeysScreen() {
     <div className="screen vscroll">
       <div className="screen-inner medium">
         <ScreenHeader eyebrow="SSH KEYS" title="密钥管理" screen="keys">
+          <SpaceFilter />
           <Button variant="outline" onClick={() => setShowImport(true)}>导入</Button>
           <Button variant="primary" onClick={() => setShowGen(true)}>生成新密钥</Button>
         </ScreenHeader>
@@ -133,12 +140,15 @@ export function KeysScreen() {
         </div>
 
         <div className="col gap-12">
-          {keys.map((k) => (
+          {shown.map((k) => {
+            const ro = readonlyReason(k.space, teams);
+            return (
             <div key={k.id} className="card hover-card row gap-14 pad-card">
               <div className="icon-chip md"><KeyRound size={17} /></div>
               <div className="grow lh-normal">
                 <div className="row gap-8">
                   <span className="mono w-semi fs-md t-strong">{k.name}</span>
+                  <SpaceBadge space={k.space} />
                   <Badge color="neutral">{k.algo === "ed25519" ? "ED25519" : "RSA 4096"}</Badge>
                   <span
                     className="clickable"
@@ -158,14 +168,18 @@ export function KeysScreen() {
               <Button variant="ghost" onClick={() => void copyPub(k.id)}>
                 {copied === k.id ? "已复制 ✓" : "复制公钥"}
               </Button>
+              <MoveSpaceButton entity="key" id={k.id} space={k.space} />
               <div
                 className="icon-btn sm plain"
-                onClick={async () => { if (await confirmAction(`删除密钥 ${k.name}?此操作不可恢复。`, "删除密钥")) await deleteKey(k.id); }}
+                title={ro ?? "删除"}
+                style={ro ? { opacity: 0.35, cursor: "not-allowed" } : undefined}
+                onClick={async () => { if (!ro && await confirmAction(`删除密钥 ${k.name}?此操作不可恢复。`, "删除密钥")) await deleteKey(k.id); }}
               >
                 <Trash2 size={16} />
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
 
         <div className="row gap-8 fs-sm t-faint mt-12">
