@@ -1,5 +1,6 @@
 //! 密钥库:生成/导入 SSH 密钥,私钥以设备密钥加密后落库(XChaCha20-Poly1305)。
-//! 设备密钥当前存于应用数据目录 0600 文件;TODO: 迁移到系统 Keychain(生物识别解锁)。
+//! 设备密钥优先存系统钥匙串;钥匙串不可用、或写入后读不回(keyring 在 Android 和未开后端的
+//! Linux 上落到内存 mock)时,回退应用数据目录下的 0600 文件。
 
 use std::path::{Path, PathBuf};
 
@@ -32,30 +33,39 @@ impl Vault {
     /// `KITE_NO_KEYCHAIN=1` 强制走文件回退 —— 用于 CI / 集成测试:每次重新编译都会
     /// 产生新二进制,系统钥匙串会视其为新程序而弹出授权框并阻塞无人值守的进程。
     pub fn open(data_dir: &Path) -> Result<Self> {
-        let path = data_dir.join(DEVICE_KEY_FILE);
         if std::env::var("KITE_NO_KEYCHAIN").is_err() {
-            if let Ok(entry) = keyring::Entry::new("com.kiteterm.app", "device-key") {
-                // 1) Keychain 已有 —— 若 device.key 仍在,说明存在用旧密钥加密的存量数据,
-                //    留作解密兜底(见 Vault::legacy),等 rewrap 迁移完再删文件
-                if let Ok(hex) = entry.get_password() {
-                    if let Some(key) = decode_key_hex(&hex) {
-                        return Ok(Self::with_device_key(&key, data_dir));
-                    }
-                }
-                // 2) 旧版 device.key 文件迁移进 Keychain(同一把密钥,无需兜底)
-                if path.exists() {
-                    let raw = std::fs::read(&path)?;
-                    let key: [u8; 32] =
-                        raw.try_into().map_err(|_| AppError("device.key 已损坏".into()))?;
-                    if entry.set_password(&encode_key_hex(&key)).is_ok() {
-                        let _ = std::fs::remove_file(&path);
-                    }
+            Self::resolve(Some(&KeyringStore), data_dir)
+        } else {
+            Self::resolve(None, data_dir)
+        }
+    }
+
+    /// 设备密钥的取用顺序。`store` 为 None 表示不用钥匙串(被显式跳过)。
+    pub(crate) fn resolve(store: Option<&dyn KeyStore>, data_dir: &Path) -> Result<Self> {
+        let path = data_dir.join(DEVICE_KEY_FILE);
+        if let Some(entry) = store {
+            // 1) Keychain 已有 —— 若 device.key 仍在,说明存在用旧密钥加密的存量数据,
+            //    留作解密兜底(见 Vault::legacy),等 rewrap 迁移完再删文件
+            if let Some(hex) = entry.get() {
+                if let Some(key) = decode_key_hex(&hex) {
                     return Ok(Self::with_device_key(&key, data_dir));
                 }
-                // 3) 全新生成并写入 Keychain
+            }
+            // 2) 旧版 device.key 文件迁移进 Keychain(同一把密钥,无需兜底)
+            if path.exists() {
+                let raw = std::fs::read(&path)?;
+                let key: [u8; 32] =
+                    raw.try_into().map_err(|_| AppError("device.key 已损坏".into()))?;
+                if store_persists(entry, &encode_key_hex(&key)) {
+                    let _ = std::fs::remove_file(&path);
+                    return Ok(Self::with_device_key(&key, data_dir));
+                }
+                // 钥匙串不能真正保存:文件仍是唯一可靠的副本,继续走下面的文件分支
+            } else {
+                // 3) 全新生成并写入 Keychain;写不进(或写进去读不回)就走文件
                 let key = XChaCha20Poly1305::generate_key(&mut AeadOsRng);
                 let key_bytes: [u8; 32] = key.into();
-                if entry.set_password(&encode_key_hex(&key_bytes)).is_ok() {
+                if store_persists(entry, &encode_key_hex(&key_bytes)) {
                     return Ok(Self::with_device_key(&key_bytes, data_dir));
                 }
             }
@@ -135,6 +145,33 @@ impl Vault {
         }
         Ok(())
     }
+}
+
+/// 设备密钥的存放处(系统钥匙串)。抽出来是为了能测试「写入成功但不持久」的后端。
+pub(crate) trait KeyStore {
+    fn get(&self) -> Option<String>;
+    /// 写入是否报告成功(不代表真的持久)
+    fn set(&self, value: &str) -> bool;
+}
+
+/// 系统钥匙串。每次调用都新建 Entry —— 这样内存 mock 后端「读不回刚写的值」能被看出来。
+pub(crate) struct KeyringStore;
+
+impl KeyStore for KeyringStore {
+    fn get(&self) -> Option<String> {
+        keyring::Entry::new("com.kiteterm.app", "device-key").ok()?.get_password().ok()
+    }
+    fn set(&self, value: &str) -> bool {
+        keyring::Entry::new("com.kiteterm.app", "device-key")
+            .and_then(|e| e.set_password(value))
+            .is_ok()
+    }
+}
+
+/// 写入并读回核对。keyring 的内存 mock(Android、未开后端的 Linux)写入总是「成功」,
+/// 但新建的 Entry 读不到 —— 只信读得回来的写入。
+fn store_persists(store: &dyn KeyStore, value: &str) -> bool {
+    store.set(value) && store.get().as_deref() == Some(value)
 }
 
 fn split_blob(blob: &[u8]) -> Result<(&[u8], &[u8])> {
@@ -224,4 +261,83 @@ fn key_to_generated(algo: &str, key: &PrivateKey) -> Result<GeneratedKey> {
 
 pub fn parse_private(pem: &str) -> Result<PrivateKey> {
     PrivateKey::from_openssh(pem).map_err(|e| AppError(format!("私钥解析失败: {e}")))
+}
+
+/// #106:设备密钥存储必须真能持久化。keyring 在 Android(以及没开 Linux 后端的 Linux)上
+/// 落到内存 mock:写入「成功」,进程一退就没了。以前这会让每次启动都换一把新设备密钥,
+/// 上次加密的私钥、主密钥全部解不开。
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("kite-vault-test/{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// 真能持久化的存储(模拟 macOS 钥匙串 / Windows 凭据管理器)
+    #[derive(Default)]
+    struct Persistent(RefCell<Option<String>>);
+    impl KeyStore for Persistent {
+        fn get(&self) -> Option<String> { self.0.borrow().clone() }
+        fn set(&self, v: &str) -> bool { *self.0.borrow_mut() = Some(v.into()); true }
+    }
+
+    /// keyring mock 的行为:写入报成功,但再读读不到(每次都是新的内存凭据)
+    struct Forgetful;
+    impl KeyStore for Forgetful {
+        fn get(&self) -> Option<String> { None }
+        fn set(&self, _: &str) -> bool { true }
+    }
+
+    #[test]
+    fn 不持久的存储上重开两次仍能解密() {
+        let d = dir("forgetful");
+        let blob = Vault::resolve(Some(&Forgetful), &d).unwrap().encrypt(b"secret").unwrap();
+        let v2 = Vault::resolve(Some(&Forgetful), &d).unwrap();
+        assert_eq!(v2.decrypt(&blob).unwrap(), b"secret", "第二次启动必须拿到同一把设备密钥");
+        assert!(d.join(DEVICE_KEY_FILE).exists(), "应回退到 0600 文件");
+    }
+
+    #[test]
+    fn 不持久的存储上不删旧文件() {
+        let d = dir("forgetful-migrate");
+        let blob = Vault::resolve(None, &d).unwrap().encrypt(b"old").unwrap();
+        let v = Vault::resolve(Some(&Forgetful), &d).unwrap();
+        assert!(d.join(DEVICE_KEY_FILE).exists(), "迁移没真正落进钥匙串时不能删 device.key");
+        assert_eq!(v.decrypt(&blob).unwrap(), b"old");
+        assert_eq!(Vault::resolve(Some(&Forgetful), &d).unwrap().decrypt(&blob).unwrap(), b"old");
+    }
+
+    #[test]
+    fn 持久存储照旧用钥匙串() {
+        let d = dir("persistent");
+        let ks = Persistent::default();
+        let blob = Vault::resolve(Some(&ks), &d).unwrap().encrypt(b"k").unwrap();
+        assert!(ks.get().is_some());
+        assert!(!d.join(DEVICE_KEY_FILE).exists(), "钥匙串可用时不写文件");
+        assert_eq!(Vault::resolve(Some(&ks), &d).unwrap().decrypt_current(&blob).unwrap(), b"k");
+    }
+
+    #[test]
+    fn 持久存储迁移旧文件后删除() {
+        let d = dir("persistent-migrate");
+        let blob = Vault::resolve(None, &d).unwrap().encrypt(b"old").unwrap();
+        let ks = Persistent::default();
+        let v = Vault::resolve(Some(&ks), &d).unwrap();
+        assert!(!d.join(DEVICE_KEY_FILE).exists(), "已真正写进钥匙串,旧文件应删除");
+        assert_eq!(v.decrypt_current(&blob).unwrap(), b"old");
+    }
+
+    /// 本机真实的 keyring:Linux 构建没有开任何 Linux 后端,keyring 落到 mock。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_真实_keyring_下重开仍能解密() {
+        let d = dir("real-linux");
+        let blob = Vault::resolve(Some(&KeyringStore), &d).unwrap().encrypt(b"x").unwrap();
+        assert_eq!(Vault::resolve(Some(&KeyringStore), &d).unwrap().decrypt(&blob).unwrap(), b"x");
+    }
 }
