@@ -12,6 +12,8 @@ pub const KEEP: usize = 200;
 
 pub const ACT_SCREEN_READ: &str = "screen_read";
 pub const ACT_SCREEN_DENIED: &str = "screen_denied";
+/// 外部工具按只读白名单自动执行了一条命令(详情:命令原文与退出码,不含输出)
+pub const ACT_COMMAND_RUN: &str = "command_run";
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]

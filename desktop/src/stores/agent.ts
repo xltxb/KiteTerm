@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { ipc } from "@/ipc";
+import { syncLeases } from "@/lib/bridgeIdle";
 import { createAgentEngine, DISABLED_REASON, type AgentTask } from "@/lib/agentEngine";
 import { useAiStore } from "@/stores/ai";
 import { useFeaturesStore } from "@/stores/features";
@@ -62,4 +63,9 @@ useFeaturesStore.subscribe((s) => {
   if (!(s.features.ai && s.features.aiAgent)) {
     useAgentStore.getState().stopAll(DISABLED_REASON);
   }
+});
+
+// AI 任务进行中占用会话:外部工具(kite run)这时不能在同一会话执行命令 (#82)
+useAgentStore.subscribe((s, prev) => {
+  if (s.tasks !== prev.tasks) syncLeases(prev.tasks, s.tasks, (id, on) => void ipc.bridgeSetLease(id, on).catch(() => {}));
 });

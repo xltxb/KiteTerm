@@ -273,3 +273,39 @@ async fn 停止批准的步骤后转残留_ctrl_c_不解除_确认空闲才放�
     assert_eq!(r.exit_code, 0, "{:?}", r.output);
     assert!(r.output.contains("pipe"), "{:?}", r.output);
 }
+
+/// 外部工具(`kite run`)经桥接的 [`SessionSource`] 走的就是这条链路:只读自动执行、
+/// 客户端断开时放弃等待(会话转残留,不会把下一条命令敲进还在跑的程序)
+#[tokio::test]
+async fn 外部工具经桥接接口执行只读命令_断开时放弃等待转残留() {
+    use crate::bridge::server::SessionSource;
+    let fx = Fx::new("agent-e2e-bridge", AgentGate::default()).await;
+    std::fs::write(fx.dir.join("b.txt"), "bridge-ok\n").unwrap();
+    let src: &dyn SessionSource = &fx.mgr;
+
+    // 测试服务端不接 exec 通道,探测拿不到结果时按「支持」处理
+    assert_eq!(src.check_shell(SID).await, Ok(()));
+
+    let r = tokio::time::timeout(Duration::from_secs(20), src.exec(SID, "x1", "cat b.txt")).await.unwrap().unwrap();
+    assert!(r.auto_ran, "外部工具只走自动执行");
+    assert_eq!((r.exit_code, r.ended_by), (0, StepEnd::Exit));
+    assert!(r.output.contains("bridge-ok"), "{:?}", r.output);
+
+    // 一条卡住的只读命令:客户端断开 → cancel 同一步
+    let pipe = fx.fifo("pipe");
+    let mgr2 = SessionManager::default();
+    mgr2.sessions.lock().unwrap().insert(
+        SID.into(),
+        SessionEntry { info: info(), ctl: fx.ctl.clone(), handle: None, recorder: Arc::new(Mutex::new(None)) },
+    );
+    let bg = tokio::spawn(async move { SessionSource::exec(&mgr2, SID, "x2", "cat pipe").await });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    src.cancel(SID, "x2");
+    let r = tokio::time::timeout(Duration::from_secs(5), bg).await.expect("cancel 后应立即返回").unwrap();
+    assert!(r.is_err() || r.as_ref().unwrap().ended_by != StepEnd::Exit, "{r:?}");
+
+    // cat 还在跑:下一条必须被拒绝
+    let e = src.exec(SID, "x3", "ls").await.unwrap_err();
+    assert!(e.0.starts_with("AGENT_BUSY_STALE"), "{}", e.0);
+    feed(&pipe, "late\n");
+}

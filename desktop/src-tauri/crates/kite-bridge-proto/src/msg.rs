@@ -10,6 +10,7 @@ pub const M_PING: &str = "ping";
 pub const M_HOSTS_LIST: &str = "hosts.list";
 pub const M_SESSIONS_LIST: &str = "sessions.list";
 pub const M_SCREEN_READ: &str = "screen.read";
+pub const M_COMMAND_RUN: &str = "command.run";
 
 /// 错误种类(稳定字符串,CLI 与 MCP 层按它分支)
 pub mod kind {
@@ -30,6 +31,14 @@ pub mod kind {
     pub const SCREEN_UNAVAILABLE: &str = "SCREEN_UNAVAILABLE";
     /// 用户拒绝或没有确认读屏
     pub const SCREEN_DENIED: &str = "SCREEN_DENIED";
+    /// 会话正被 AI 分步任务或另一条外部命令占用,或上一条命令可能还在终端里运行
+    pub const SESSION_BUSY: &str = "SESSION_BUSY";
+    /// 用户正在终端里打字,或终端正开着全屏程序
+    pub const TERMINAL_NOT_IDLE: &str = "TERMINAL_NOT_IDLE";
+    /// 远端登录 shell 不是 POSIX 系,跑不了包装后的命令
+    pub const SHELL_UNSUPPORTED: &str = "SHELL_UNSUPPORTED";
+    /// 命令不在只读白名单内,需要用户批准
+    pub const APPROVAL_REQUIRED: &str = "APPROVAL_REQUIRED";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -234,4 +243,33 @@ pub struct ScreenReadResult {
     pub lines: Vec<String>,
     /// 被脱敏的行数
     pub redacted: u32,
+}
+
+/// `command.run` 的参数
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandRunParams {
+    /// 会话 id,或主机名 / 主机 id(该主机恰好一个已连接会话时)
+    pub session: String,
+    pub command: String,
+    /// 给用户看的说明(审批弹窗里标注为「客户端说明」)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandRunResult {
+    pub session: String,
+    pub host: String,
+    /// `readonly`(按只读白名单自动执行)
+    pub verdict: String,
+    /// 命令的退出码;等待超时时为 -1
+    pub exit_code: i32,
+    /// `exit` 正常结束 / `timeout` 等待超时(命令可能还在运行)/ `interrupted` 被中断
+    pub ended_by: String,
+    /// 远端输出(不可信数据)
+    pub output: String,
+    /// 输出超过上限,前面一部分被丢掉了
+    pub truncated: bool,
 }

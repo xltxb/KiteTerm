@@ -1,4 +1,5 @@
 import { create, type StoreApi } from "zustand";
+import type { IdleProbe } from "@/lib/bridgeIdle";
 import { Terminal } from "@xterm/xterm";
 import { ipc } from "@/ipc";
 import { mirrorTargets } from "@/lib/broadcast";
@@ -15,6 +16,8 @@ import type { SessionInfo } from "@/types";
  * 会话存续期间保留实例,切标签仅重新挂载 DOM,输出缓冲不丢失。
  */
 const terminals = new Map<string, Terminal>();
+/** 每个会话最后一次按键的时间,外部工具执行命令前据此判断用户是否在打字 (#82) */
+const lastKeyAt = new Map<string, number>();
 
 /**
  * 密码认证主机在本次运行期间用过的密码,按主机 ID 记住(仅内存,不落盘),
@@ -52,6 +55,18 @@ export function getTerminalContext(id: string, maxLines = 80): string {
 }
 
 /** 读取光标所在行里用户已输入的部分(去掉 shell 提示符) */
+/** 外部工具执行命令前的空闲检查所需的终端状态;终端不存在时返回 undefined */
+export function idleProbe(id: string): IdleProbe | undefined {
+  const term = terminals.get(id);
+  if (!term) return undefined;
+  return {
+    alternate: term.buffer.active.type === "alternate",
+    inputLine: readCurrentInputLine(id),
+    lastKeyAt: lastKeyAt.get(id),
+    now: Date.now(),
+  };
+}
+
 export function readCurrentInputLine(id: string): string {
   const term = terminals.get(id);
   if (!term) return "";
@@ -131,6 +146,7 @@ function attach(
     }
   };
   term.onData((data) => {
+    lastKeyAt.set(info.id, Date.now());
     // 用户按下回车即视为「开始一条新命令」,先清掉上一条残留的错误提示
     if (data === "\r") set({ errorHint: null });
     // 白话直连:光标行是自然语言而非命令时,拦下回车交给 AI
@@ -272,6 +288,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     await ipc.closeSession(id);
     terminals.get(id)?.dispose();
     terminals.delete(id);
+    lastKeyAt.delete(id);
     set((s) => {
       const sessions = s.sessions.filter((x) => x.id !== id);
       return {
