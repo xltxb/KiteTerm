@@ -476,6 +476,15 @@ pub fn sync_status(state: State<AppState>) -> Result<SyncStatus> {
 }
 
 #[tauri::command]
+pub fn sync_set_device_label(
+    state: State<AppState>,
+    name: Option<String>,
+    kind: Option<String>,
+) -> Result<()> {
+    sync::set_device_label(&state.db, name.as_deref(), kind.as_deref())
+}
+
+#[tauri::command]
 pub fn sync_get_config(state: State<AppState>) -> Result<SyncConfig> {
     sync::get_config(&state.db)
 }

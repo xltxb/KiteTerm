@@ -165,6 +165,7 @@ pub fn run() {
             commands::set_recording_sync,
             commands::monitor_samples,
             commands::sync_status,
+            commands::sync_set_device_label,
             commands::sync_get_config,
             commands::sync_save_config,
             commands::sync_now,

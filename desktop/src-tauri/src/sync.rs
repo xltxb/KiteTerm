@@ -184,10 +184,16 @@ pub fn get_status(db: &Db) -> Result<SyncStatus> {
         .map(|m| m.devices)
         .unwrap_or_default();
     let me = db.device_id();
+    let (my_name, my_kind) = device_label(db);
     let devices = devices
         .into_iter()
         .map(|mut d| {
             d.current = d.id == me;
+            if d.current {
+                // 本机名字 / 类型以本地设置为准,不必等下次同步写回 manifest
+                d.name = my_name.clone();
+                d.kind = my_kind.clone();
+            }
             d
         })
         .collect();
@@ -691,6 +697,46 @@ pub async fn sync_now(app: AppHandle, db: Arc<Db>, vault: Arc<Vault>) -> Result<
     result
 }
 
+const KV_DEVICE_NAME: &str = "sync_device_name";
+const KV_DEVICE_KIND: &str = "sync_device_kind";
+const DEVICE_KINDS: [&str; 4] = ["laptop", "desktop", "phone", "tablet"];
+const DEVICE_NAME_MAX: usize = 40;
+
+/// 设备清单里显示的名字与类型。名字:用户设置的优先,否则主机名(iOS 16+ 读不到用户起的
+/// 设备名,只能让用户自己填);类型:用户设置的优先,否则按平台(移动端 phone,桌面 laptop)。
+pub fn device_label(db: &Db) -> (String, String) {
+    let name = db
+        .kv_get(KV_DEVICE_NAME)
+        .ok()
+        .flatten()
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| whoami::fallible::hostname().unwrap_or_else(|_| "此设备".into()));
+    let kind = db
+        .kv_get(KV_DEVICE_KIND)
+        .ok()
+        .flatten()
+        .filter(|k| DEVICE_KINDS.contains(&k.as_str()))
+        .unwrap_or_else(|| if cfg!(mobile) { "phone" } else { "laptop" }.into());
+    (name, kind)
+}
+
+/// 设置设备名 / 类型;传 None 表示不改。名字去首尾空白、截到 40 字,空串表示恢复默认。
+pub fn set_device_label(db: &Db, name: Option<&str>, kind: Option<&str>) -> Result<()> {
+    if let Some(k) = kind {
+        if !DEVICE_KINDS.contains(&k) {
+            return Err(AppError(format!("不认识的设备类型: {k}")));
+        }
+    }
+    if let Some(n) = name {
+        let n: String = n.trim().chars().take(DEVICE_NAME_MAX).collect();
+        db.kv_set(KV_DEVICE_NAME, &n)?;
+    }
+    if let Some(k) = kind {
+        db.kv_set(KV_DEVICE_KIND, k)?;
+    }
+    Ok(())
+}
+
 /// 一次 `sync_space` 的可调参数
 #[derive(Debug, Clone)]
 pub struct SyncOpts {
@@ -710,7 +756,12 @@ impl SyncOpts {
 /// 无 UI 依赖的一次完整推拉(集成测试亦复用)
 pub async fn sync_once(db: &Db, vault: &Vault) -> Result<()> {
     let (bucket, _cfg, prefix) = open_bucket(db, vault).await?;
-    sync_space(db, vault, &S3Store(bucket), &prefix, &SyncOpts::personal()).await
+    // 移动端:rust-s3 自己的 TLS 读系统证书库,iOS / Android 上为空 —— 改走预签名 + reqwest
+    #[cfg(mobile)]
+    let store = crate::sync_store::PresignedS3Store::new(bucket).map_err(|e| AppError(e.to_string()))?;
+    #[cfg(not(mobile))]
+    let store = S3Store(bucket);
+    sync_space(db, vault, &store, &prefix, &SyncOpts::personal()).await
 }
 
 /// 在一个空间(对象前缀)上做一次完整推拉。存储经 `ObjectStore` 抽象,测试可换成 `MemStore`。
@@ -762,7 +813,7 @@ pub async fn sync_space(
 
     // ---- manifest:设备清单(主密钥加密;If-Match 乐观锁,冲突重读重算)----
     let manifest_key = format!("{prefix}/manifest.json");
-    let host_name = whoami::fallible::hostname().unwrap_or_else(|_| "此设备".into());
+    let (host_name, device_kind) = device_label(db);
     let mut manifest_saved = false;
     for attempt in 0..3 {
         let (mut manifest, etag): (Manifest, Option<String>) =
@@ -783,7 +834,7 @@ pub async fn sync_space(
         manifest.devices.push(SyncDevice {
             id: me.clone(),
             name: host_name.clone(),
-            kind: "laptop".into(),
+            kind: device_kind.clone(),
             last_seen_at: now.clone(),
             current: false,
         });
@@ -1399,6 +1450,58 @@ mod store_tests {
         )
         .unwrap();
         assert_eq!(m.devices.len(), 2);
+    }
+
+    fn my_device(db: &Db) -> SyncDevice {
+        let m: Manifest = serde_json::from_str(&db.kv_get("sync_manifest").unwrap().unwrap()).unwrap();
+        m.devices.into_iter().find(|d| d.id == db.device_id()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn manifest_用用户设置的设备名与类型() {
+        let store = MemStore::new();
+        let (a, va) = device("label-a", 1);
+        set_device_label(&a, Some("  我的 iPad  "), Some("tablet")).unwrap();
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        let d = my_device(&a);
+        assert_eq!((d.name.as_str(), d.kind.as_str()), ("我的 iPad", "tablet"));
+
+        // 清空名字回到主机名;不认识的类型被拒
+        set_device_label(&a, Some(""), None).unwrap();
+        assert!(set_device_label(&a, None, Some("toaster")).is_err());
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        let d = my_device(&a);
+        assert_eq!(d.kind, "tablet", "没传类型时保留原值");
+        assert_eq!(d.name, whoami::fallible::hostname().unwrap_or_else(|_| "此设备".into()));
+    }
+
+    #[tokio::test]
+    async fn 默认设备类型按平台() {
+        let store = MemStore::new();
+        let (a, va) = device("label-default", 1);
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        assert_eq!(my_device(&a).kind, if cfg!(mobile) { "phone" } else { "laptop" });
+        // 库里存了不认识的值(旧版本 / 手改)时也回到默认
+        a.kv_set(KV_DEVICE_KIND, "toaster").unwrap();
+        assert_eq!(device_label(&a).1, if cfg!(mobile) { "phone" } else { "laptop" });
+    }
+
+    #[tokio::test]
+    async fn 改名后状态里本机立即显示新名字() {
+        let store = MemStore::new();
+        let (a, va) = device("label-status", 1);
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        set_device_label(&a, Some("值班手机"), Some("phone")).unwrap();
+        let st = get_status(&a).unwrap();
+        let me = st.devices.iter().find(|d| d.current).unwrap();
+        assert_eq!((me.name.as_str(), me.kind.as_str()), ("值班手机", "phone"), "不必等下次同步");
+    }
+
+    #[test]
+    fn 设备名过长截断() {
+        let (a, _) = device("label-long", 1);
+        set_device_label(&a, Some(&"名".repeat(100)), None).unwrap();
+        assert_eq!(device_label(&a).0.chars().count(), 40);
     }
 
     #[tokio::test]

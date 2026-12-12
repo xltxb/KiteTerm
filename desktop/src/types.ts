@@ -292,7 +292,7 @@ export interface SyncStatus {
 export interface SyncDevice {
   id: string;
   name: string;
-  kind: "laptop" | "desktop" | "phone";
+  kind: "laptop" | "desktop" | "phone" | "tablet";
   lastSeenAt: string;
   current: boolean;
 }

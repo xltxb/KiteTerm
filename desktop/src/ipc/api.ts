@@ -26,6 +26,7 @@ import type {
   Snippet,
   SshKey,
   SyncConfig,
+  SyncDevice,
   SyncStatus,
   TotpSetup,
   TransferJob,
@@ -194,6 +195,8 @@ export interface KiteIpc {
 
   // ---- sync(S3 凭据由管理平台下发,本地仅配置分项开关与主密码)----
   getSyncStatus(): Promise<SyncStatus>;
+  /** 本机在设备列表里的名字(空串恢复默认)与类型;不传表示不改 */
+  setSyncDeviceLabel(name?: string, kind?: SyncDevice["kind"]): Promise<void>;
   getSyncConfig(): Promise<SyncConfig>;
   saveSyncConfig(cfg: SyncConfig & { secretKey?: string; masterPassword?: string }): Promise<void>;
   syncNow(): Promise<void>;
