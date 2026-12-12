@@ -3,6 +3,9 @@
 //! 抽在这里是因为 forward 的端到端测试和 ssh 的会话测试都要一个真的
 //! `Handle<ClientHandler>`,而造它只能靠真地连一次 SSH。
 
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::net::{TcpListener, TcpStream};
@@ -10,11 +13,24 @@ use tokio::net::{TcpListener, TcpStream};
 /// 测试用 SSH 服务端:任何密码都放行,direct-tcpip 照实连到请求的目标,
 /// tcpip-forward 照实在本机监听并把进来的连接经 forwarded-tcpip 回送给客户端
 /// —— 与 OpenSSH sshd 对这两类请求的处理一致。
-#[derive(Default)]
+///
+/// 会话通道支持 pty + shell:在伪终端里起一个真的 `/bin/sh`(提示符 `$ `,工作目录
+/// `shell_dir`),通道数据写进它的输入,它的输出原样回送;shell 退出时回报退出码并关通道。
 struct TestSshServer {
     /// tcpip-forward 起的监听任务。russh 在会话结束时丢弃 handler,
     /// 这里随之中止监听 —— 对应 sshd 在客户端断开后释放远程转发端口
     listeners: Vec<tokio::task::JoinHandle<()>>,
+    /// 交互式 shell 的工作目录
+    shell_dir: PathBuf,
+    /// 各通道请求的终端尺寸(cols, rows),起 shell 时用
+    ptys: HashMap<russh::ChannelId, (u16, u16)>,
+    shells: HashMap<russh::ChannelId, TestShell>,
+}
+
+struct TestShell {
+    writer: Box<dyn std::io::Write + Send>,
+    master: Box<dyn portable_pty::MasterPty + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
 }
 
 impl Drop for TestSshServer {
@@ -22,6 +38,60 @@ impl Drop for TestSshServer {
         for t in &self.listeners {
             t.abort();
         }
+        // 会话结束:像 sshd 一样结束 shell
+        for sh in self.shells.values_mut() {
+            let _ = sh.child.kill();
+        }
+    }
+}
+
+impl TestSshServer {
+    fn spawn_shell(&mut self, channel: russh::ChannelId, handle: russh::server::Handle) -> std::io::Result<()> {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        let (cols, rows) = self.ptys.get(&channel).copied().unwrap_or((80, 24));
+        let pair = native_pty_system()
+            .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.cwd(&self.shell_dir);
+        cmd.env("PS1", "$ ");
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("HOME", &self.shell_dir);
+        cmd.env_remove("ENV"); // 不读用户的 sh 启动文件
+        let child = pair.slave.spawn_command(cmd).map_err(|e| std::io::Error::other(e.to_string()))?;
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().map_err(|e| std::io::Error::other(e.to_string()))?;
+        let writer = pair.master.take_writer().map_err(|e| std::io::Error::other(e.to_string()))?;
+
+        // 读取线程:shell 输出 → 通道;读到 EOF 即 shell 已退出
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match std::io::Read::read(&mut reader, &mut buf) {
+                    Ok(0) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some(bytes) = rx.recv().await {
+                if handle.data(channel, bytes).await.is_err() {
+                    return;
+                }
+            }
+            let _ = handle.exit_status_request(channel, 0).await;
+            let _ = handle.eof(channel).await;
+            let _ = handle.close(channel).await;
+        });
+        self.shells.insert(channel, TestShell { writer, master: pair.master, child });
+        Ok(())
     }
 }
 
@@ -34,6 +104,71 @@ impl russh::server::Handler for TestSshServer {
         _password: &str,
     ) -> std::result::Result<russh::server::Auth, Self::Error> {
         Ok(russh::server::Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: russh::Channel<russh::server::Msg>,
+        reply: russh::server::ChannelOpenHandle,
+        _session: &mut russh::server::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: russh::ChannelId,
+        _term: &str,
+        col_width: u32,
+        row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _modes: &[(russh::Pty, u32)],
+        session: &mut russh::server::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        self.ptys.insert(channel, (col_width as u16, row_height as u16));
+        session.channel_success(channel)
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: russh::ChannelId,
+        session: &mut russh::server::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        match self.spawn_shell(channel, session.handle()) {
+            Ok(()) => session.channel_success(channel),
+            Err(_) => session.channel_failure(channel),
+        }
+    }
+
+    async fn data(
+        &mut self,
+        channel: russh::ChannelId,
+        data: &[u8],
+        _session: &mut russh::server::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        if let Some(sh) = self.shells.get_mut(&channel) {
+            let _ = sh.writer.write_all(data);
+            let _ = sh.writer.flush();
+        }
+        Ok(())
+    }
+
+    async fn window_change_request(
+        &mut self,
+        channel: russh::ChannelId,
+        col_width: u32,
+        row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _session: &mut russh::server::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        if let Some(sh) = self.shells.get(&channel) {
+            let size = portable_pty::PtySize { rows: row_height as u16, cols: col_width as u16, pixel_width: 0, pixel_height: 0 };
+            let _ = sh.master.resize(size);
+        }
+        Ok(())
     }
 
     async fn channel_open_direct_tcpip(
@@ -96,6 +231,11 @@ impl russh::server::Handler for TestSshServer {
 
 /// 起测试 SSH 服务端,返回监听端口
 pub(crate) async fn spawn_ssh_server() -> u16 {
+    spawn_ssh_server_in(std::env::temp_dir()).await
+}
+
+/// 同上;交互式 shell 以 `shell_dir` 为工作目录
+pub(crate) async fn spawn_ssh_server_in(shell_dir: PathBuf) -> u16 {
     use russh::keys::ssh_key::getrandom::SysRng;
     use russh::keys::ssh_key::rand_core::UnwrapErr;
     use russh::keys::ssh_key::{Algorithm, PrivateKey};
@@ -110,9 +250,10 @@ pub(crate) async fn spawn_ssh_server() -> u16 {
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let config = config.clone();
+            let (config, shell_dir) = (config.clone(), shell_dir.clone());
             tokio::spawn(async move {
-                if let Ok(session) = russh::server::run_stream(config, stream, TestSshServer::default()).await
+                let handler = TestSshServer { listeners: Vec::new(), shell_dir: shell_dir.clone(), ptys: HashMap::new(), shells: HashMap::new() };
+                if let Ok(session) = russh::server::run_stream(config, stream, handler).await
                 {
                     let _ = session.await;
                 }
@@ -142,9 +283,6 @@ pub(crate) async fn spawn_echo_server() -> u16 {
 //
 // 以一个本机目录为根,经内存管道接上 russh-sftp 的服务端,给需要真实读写远端文件的测试用
 // (远程编辑等)。只实现了这些测试用到的请求;路径一律拼在 root 下面。
-
-use std::collections::HashMap;
-use std::path::PathBuf;
 
 use russh_sftp::protocol::{
     Attrs, Data, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode, Version,

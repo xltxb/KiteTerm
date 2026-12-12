@@ -430,6 +430,57 @@ fn should_reconnect(end: SessionEnd, auto_reconnect: bool) -> bool {
     end == SessionEnd::Broken && auto_reconnect
 }
 
+/// [`agent_ctl`] 的处理结果
+pub(crate) enum ShellCtl {
+    /// 已处理
+    Done,
+    /// 往通道写失败:连接已断
+    ChannelClosed,
+    /// 与 AI 分步执行无关的消息,原样交回调用方
+    Other(Ctl),
+}
+
+/// 送往交互式 shell 的控制消息里,跟 AI 分步执行有关的几种:用户键入(Ctrl-C 会中止正在等的
+/// 那一步)、注入一步、停止、确认终端已空闲。会话主循环与端到端测试共用这一份,
+/// 测到的就是线上的注入顺序。
+pub(crate) async fn agent_ctl(agent: &mut crate::agent::AgentGate, channel: &Channel<client::Msg>, ctl: Ctl) -> ShellCtl {
+    match ctl {
+        Ctl::Data(bytes) => {
+            // 用户按 Ctrl-C 会中止正在等的那一步(哨兵不会再来了)
+            agent.on_user_input(&bytes);
+            if channel.data(&bytes[..]).await.is_err() {
+                return ShellCtl::ChannelClosed;
+            }
+        }
+        Ctl::AgentCancel(step_id) => agent.cancel(&step_id),
+        Ctl::AgentReset => agent.reset(),
+        Ctl::AgentStep(cmd, nonce, step_id, auto, reply) => {
+            // 上一步还在等哨兵、或上一步超时后的残留还没解除时,begin 会回错误
+            if agent.begin(nonce, step_id, auto, reply, Instant::now()) {
+                // 先清掉用户可能敲了一半的输入 —— 只读命令是自动注入的,
+                // 用户没机会先把手挪开。\x15 是 readline 的 kill-line。
+                // (这挡不住用户正开着 vim/less 的情况,那属于已知限制。)
+                if channel.data(&b"\x15"[..]).await.is_err() || channel.data(cmd.as_bytes()).await.is_err() {
+                    return ShellCtl::ChannelClosed;
+                }
+            }
+        }
+        other => return ShellCtl::Other(other),
+    }
+    ShellCtl::Done
+}
+
+/// 等到 AI 步骤的超时时刻;没有超时就永远不返回。
+///
+/// 超时必须是 select 里独立的分支 —— 挂住的命令不产生输出,
+/// 依附在数据分支上的判断永远等不到被求值的机会
+pub(crate) async fn until(deadline: Option<std::time::Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// 会话主循环:通道输出 → 前端事件;控制消息 → 通道;异常断开时按设置自动重连
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
@@ -528,33 +579,24 @@ async fn run_session(
                     }
                 }
                 ctl = ctl_rx.recv() => {
+                    let ctl = match ctl {
+                        None => Ctl::Close,
+                        Some(c) => match agent_ctl(&mut agent, &channel, c).await {
+                            ShellCtl::Done => continue,
+                            ShellCtl::ChannelClosed => break,
+                            ShellCtl::Other(c) => c,
+                        },
+                    };
                     match ctl {
-                        Some(Ctl::Data(bytes)) => {
-                            // 用户按 Ctrl-C 会中止正在等的那一步(哨兵不会再来了)
-                            agent.on_user_input(&bytes);
-                            if channel.data(&bytes[..]).await.is_err() { break; }
-                        }
-                        Some(Ctl::Resize(c, r)) => {
+                        Ctl::Resize(c, r) => {
                             let _ = channel.window_change(c as u32, r as u32, 0, 0).await;
                         }
-                        Some(Ctl::Close) | None => {
+                        Ctl::Close => {
                             end = SessionEnd::UserClosed;
                             let _ = channel.eof().await;
                             break;
                         }
-                        Some(Ctl::AgentCancel(step_id)) => agent.cancel(&step_id),
-                        Some(Ctl::AgentReset) => agent.reset(),
-                        Some(Ctl::AgentStep(cmd, nonce, step_id, auto, reply)) => {
-                            // 上一步还在等哨兵、或上一步超时后的残留还没解除时,begin 会回错误
-                            if agent.begin(nonce, step_id, auto, reply, Instant::now()) {
-                                // 先清掉用户可能敲了一半的输入 —— 只读命令是自动注入的,
-                                // 用户没机会先把手挪开。\x15 是 readline 的 kill-line。
-                                // (这挡不住用户正开着 vim/less 的情况,那属于已知限制。)
-                                if channel.data(&b"\x15"[..]).await.is_err() { break; }
-                                if channel.data(cmd.as_bytes()).await.is_err() { break; }
-                            }
-                        }
-                        Some(Ctl::DropUpload(paths)) => {
+                        Ctl::DropUpload(paths) => {
                             let (files, rejected) = split_droppable(paths);
                             if !rejected.is_empty() {
                                 let names: Vec<String> = rejected
@@ -570,21 +612,14 @@ async fn run_session(
                             pending_drop = Some(PendingDrop::new(files, Instant::now()));
                             if channel.data(DROP_RZ_COMMAND).await.is_err() { break; }
                         }
-                        Some(Ctl::SendFiles(_)) | Some(Ctl::ReceiveInto(_)) | Some(Ctl::CancelTransfer) => {
+                        Ctl::SendFiles(_) | Ctl::ReceiveInto(_) | Ctl::CancelTransfer => {
                             // 非传输态收到,忽略(仅传输态由 zmodem::run 消费)
                         }
+                        // 已由 agent_ctl 处理
+                        Ctl::Data(_) | Ctl::AgentStep(..) | Ctl::AgentCancel(_) | Ctl::AgentReset => {}
                     }
                 }
-                // 超时必须是独立分支 —— 挂住的命令不产生输出,
-                // 依附在数据分支上的判断永远等不到被求值的机会
-                _ = async {
-                    match agent_deadline {
-                        Some(d) => tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {
-                    agent.on_deadline();
-                }
+                _ = until(agent_deadline) => agent.on_deadline(),
             }
         }
 
@@ -1277,6 +1312,9 @@ pub fn spawn_latency_loop(app: AppHandle, db: Arc<Db>) {
         }
     });
 }
+
+#[cfg(test)]
+mod agent_e2e;
 
 #[cfg(test)]
 mod tests {
