@@ -2747,4 +2747,220 @@ mod tests {
         let e = run_err(c2.call(M_COMMAND_RUN, json!({"session": "nope", "command": "ls"})).await);
         assert_eq!(e.kind(), kind::SESSION_NOT_FOUND);
     }
+
+
+    // ---- kite mcp 端到端:真桥 + 假会话 ----
+
+    struct Mcp {
+        w: tokio::io::DuplexStream,
+        r: tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+        done: tokio::task::JoinHandle<i32>,
+    }
+    impl Mcp {
+        async fn start(fx: &mut Fx, progress_every: Duration) -> Mcp {
+            let store = temp_dir("bridge-mcp-store");
+            let (tok, _) = fx.pair("Claude Code").await;
+            kite_cli::TokenStore::file(store.clone()).set("default", &tok).unwrap();
+            let ctx = kite_cli::Ctx { endpoint: fx.sock.clone(), store: kite_cli::TokenStore::file(store) };
+            let (cw, sr) = tokio::io::duplex(1 << 20);
+            let (sw, cr) = tokio::io::duplex(1 << 20);
+            let opts = kite_cli::mcp::McpOptions { progress_every };
+            let done = tokio::spawn(kite_cli::mcp::serve(Arc::new(ctx), "default".into(), opts, sr, sw));
+            use tokio::io::AsyncBufReadExt;
+            let mut m = Mcp { w: cw, r: BufReader::new(cr).lines(), done };
+            let r = m.call(json!(0), "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}})).await;
+            assert!(r["result"].is_object(), "{r}");
+            m.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await;
+            m
+        }
+        async fn send(&mut self, v: Value) {
+            use tokio::io::AsyncWriteExt;
+            self.w.write_all(format!("{v}\n").as_bytes()).await.unwrap();
+        }
+        async fn recv(&mut self) -> Value {
+            let line = tokio::time::timeout(Duration::from_secs(3), self.r.next_line()).await.expect("等 MCP 输出超时").unwrap().expect("MCP 输出结束");
+            serde_json::from_str(&line).unwrap()
+        }
+        async fn call(&mut self, id: Value, method: &str, params: Value) -> Value {
+            self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).await;
+            let r = self.recv().await;
+            assert_eq!(r["id"], id, "{r}");
+            r
+        }
+        fn start_tool(&mut self, id: u64, name: &str, args: Value) -> impl std::future::Future<Output = ()> + '_ {
+            self.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}}))
+        }
+        async fn tool(&mut self, id: u64, name: &str, args: Value) -> Value {
+            self.start_tool(id, name, args).await;
+            let r = self.recv().await;
+            assert_eq!(r["id"], id, "{r}");
+            r["result"].clone()
+        }
+    }
+    fn mcp_ok(r: &Value) -> Value {
+        assert_ne!(r["isError"], true, "不应是工具错误:{r}");
+        serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+    fn mcp_err(r: &Value) -> Value {
+        assert_eq!(r["isError"], true, "应是工具错误:{r}");
+        serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+    const P: Duration = Duration::from_secs(60);
+
+    #[tokio::test]
+    async fn mcp_列主机_列会话_读屏() {
+        let mut fx = Fx::new(T).await;
+        let (web, _, _) = seed_hosts(&fx.db);
+        fx.sessions.set(vec![sess("s1", &web.id, "ssh", "connected")]);
+        let mut m = Mcp::start(&mut fx, P).await;
+
+        let r = mcp_ok(&m.tool(1, "list_sessions", json!({})).await);
+        assert_eq!(r["sessions"][0]["id"], "s1");
+
+        let r = mcp_ok(&m.tool(2, "list_hosts", json!({"query": "web"})).await);
+        assert_eq!(r["hosts"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(r["hosts"][0]["name"], "prod-web-1");
+        assert_eq!(r["hosts"][0]["sessions"], json!(["s1"]));
+        assert!(!r.to_string().contains("k_secret_key_id"), "不得输出钥匙 id:{r}");
+
+        // 读屏:首次需许可;scrollback 原样传给桌面端
+        m.start_tool(3, "read_screen", json!({"session": "s1", "scrollback": 5})).await;
+        let p = fx.consent().await;
+        assert_eq!(p.client_name, "Claude Code");
+        fx.bridge.respond_screen_consent(&p.id, true);
+        assert_eq!(fx.answer(snap(&["$ uptime", "up 3 days"])).await.scrollback, 5);
+        let r = m.recv().await;
+        assert_eq!(r["id"], 3);
+        let screen = mcp_ok(&r["result"]);
+        assert_eq!(screen["lines"], json!(["$ uptime", "up 3 days"]));
+
+        // 拒绝读屏 → 工具错误,带错误码
+        fx.sessions.set(vec![sess("s1", &web.id, "ssh", "connected"), sess("s2", &web.id, "ssh", "connected")]);
+        m.start_tool(4, "read_screen", json!({"session": "s2"})).await;
+        let p = fx.consent().await;
+        fx.bridge.respond_screen_consent(&p.id, false);
+        let r = m.recv().await;
+        assert_eq!(mcp_err(&r["result"])["error"], kind::SCREEN_DENIED);
+
+        // 主机名对应多个会话 → SESSION_AMBIGUOUS,消息里列出候选
+        let e = mcp_err(&m.tool(5, "read_screen", json!({"session": web.id})).await);
+        assert_eq!(e["error"], kind::SESSION_AMBIGUOUS);
+        assert!(e["message"].as_str().unwrap().contains("s2"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn mcp_只读命令自动执行_需批准的命令走审批() {
+        use crate::agent::StepEnd;
+        let mut fx = Fx::new(T).await;
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
+        let mut m = Mcp::start(&mut fx, P).await;
+
+        fx.sessions.push(Ok(step(3, "active", StepEnd::Exit)));
+        m.start_tool(1, "run_command", json!({"session": "s1", "command": "systemctl status nginx"})).await;
+        fx.idle(Ok(())).await;
+        let r = m.recv().await;
+        let out = mcp_ok(&r["result"]);
+        assert_eq!((out["verdict"].as_str(), out["exitCode"].as_i64(), out["output"].as_str()), (Some("readonly"), Some(3), Some("active")));
+        assert_eq!(out["endedBy"], "exit");
+
+        // 需批准:说明和时限传给弹窗;拒绝 → 工具错误,命令不执行
+        let n = fx.sessions.execs().len();
+        m.start_tool(2, "run_command", json!({"session": "s1", "command": "systemctl restart nginx", "reason": "配置已改", "timeoutSec": 300})).await;
+        let p = fx.approval().await;
+        assert_eq!(p.command, "systemctl restart nginx");
+        assert_eq!(p.client_reason.as_deref(), Some("配置已改"));
+        assert_eq!(p.client_name, "Claude Code");
+        assert_eq!(p.timeout_sec, 300);
+        fx.bridge.respond_approval(&p.id, false);
+        let r = m.recv().await;
+        assert_eq!(mcp_err(&r["result"])["error"], kind::APPROVAL_DENIED);
+        assert_eq!(fx.sessions.execs().len(), n);
+
+        // 批准 → 执行,verdict = approved
+        fx.sessions.push(Ok(step(0, "ok", StepEnd::Exit)));
+        m.start_tool(3, "run_command", json!({"session": "s1", "command": "systemctl restart nginx"})).await;
+        let p = fx.approval().await;
+        fx.bridge.respond_approval(&p.id, true);
+        fx.idle(Ok(())).await;
+        let r = m.recv().await;
+        assert_eq!(mcp_ok(&r["result"])["verdict"], "approved");
+        assert_eq!(fx.sessions.execs().last().unwrap().2, "systemctl restart nginx");
+
+        // 终端不空闲 → 工具错误 TERMINAL_NOT_IDLE
+        m.start_tool(4, "run_command", json!({"session": "s1", "command": "uptime"})).await;
+        fx.idle(Err("正在输入".into())).await;
+        let r = m.recv().await;
+        assert_eq!(mcp_err(&r["result"])["error"], kind::TERMINAL_NOT_IDLE);
+    }
+
+    #[tokio::test]
+    async fn mcp_等审批时其他调用照常_取消后弹窗关闭且不回响应() {
+        let mut fx = Fx::new(T).await;
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
+        let mut m = Mcp::start(&mut fx, P).await;
+
+        m.start_tool(7, "run_command", json!({"session": "s1", "command": "reboot"})).await;
+        let p = fx.approval().await;
+        // 等审批期间,别的调用不被挡住
+        let r = mcp_ok(&m.tool(8, "list_sessions", json!({})).await);
+        assert_eq!(r["sessions"][0]["id"], "s1");
+
+        m.send(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7, "reason": "用户中止"}})).await;
+        assert_eq!(fx.approval_closed().await, p.id);
+        // 被取消的请求不再回响应:下一条输出就是 ping 的
+        assert_eq!(m.call(json!(9), "ping", json!({})).await["result"], json!({}));
+        assert!(fx.sessions.execs().is_empty(), "取消的命令不得执行");
+    }
+
+    #[tokio::test]
+    async fn mcp_输入结束时放弃进行中的调用() {
+        let mut fx = Fx::new(T).await;
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
+        let mut m = Mcp::start(&mut fx, P).await;
+        m.start_tool(1, "run_command", json!({"session": "s1", "command": "reboot"})).await;
+        let p = fx.approval().await;
+        let Mcp { w, r, done } = m;
+        drop(w);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(3), done).await.expect("应退出").unwrap(), 0);
+        assert_eq!(fx.approval_closed().await, p.id);
+        drop(r);
+    }
+
+    #[tokio::test]
+    async fn mcp_给了进度令牌时_等待期间定期发进度通知() {
+        let mut fx = Fx::new(T).await;
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
+        let mut m = Mcp::start(&mut fx, Duration::from_millis(40)).await;
+        m.send(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "run_command", "arguments": {"session": "s1", "command": "reboot"}, "_meta": {"progressToken": "tok-1"}}})).await;
+        let p = fx.approval().await;
+        let mut last = -1.0;
+        for _ in 0..3 {
+            let n = m.recv().await;
+            assert_eq!(n["method"], "notifications/progress", "{n}");
+            assert!(n.get("id").is_none(), "通知不能带 id:{n}");
+            assert_eq!(n["params"]["progressToken"], "tok-1");
+            let v = n["params"]["progress"].as_f64().unwrap();
+            assert!(v > last, "进度值必须递增");
+            last = v;
+        }
+        fx.bridge.respond_approval(&p.id, false);
+        loop {
+            let r = m.recv().await;
+            if r["id"] == 1 {
+                assert_eq!(mcp_err(&r["result"])["error"], kind::APPROVAL_DENIED);
+                break;
+            }
+            assert_eq!(r["method"], "notifications/progress");
+        }
+        // 结束后不再发进度
+        assert!(tokio::time::timeout(Duration::from_millis(150), m.r.next_line()).await.is_err(), "调用结束后不应再有输出");
+
+        // 没给进度令牌:不发进度通知
+        m.start_tool(2, "run_command", json!({"session": "s1", "command": "reboot"})).await;
+        let p = fx.approval().await;
+        assert!(tokio::time::timeout(Duration::from_millis(150), m.r.next_line()).await.is_err(), "没有进度令牌时不该发通知");
+        fx.bridge.respond_approval(&p.id, false);
+        assert_eq!(m.recv().await["id"], 2);
+    }
 }
