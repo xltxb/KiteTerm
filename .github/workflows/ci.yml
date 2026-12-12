@@ -75,9 +75,9 @@ jobs:
           cache-dependency-path: desktop/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - name: 生成 Android 工程并打调试包
-        env:
-          NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
         run: |
+          # 运行器预装的 NDK 路径是机器环境变量,`env` 上下文里取不到
+          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           set -o pipefail
           run_logged() { "$@" 2>&1 | tee -a "$RUNNER_TEMP/step.log" || { tail -c 3500 "$RUNNER_TEMP/step.log" | python3 -c 'import sys;d=sys.stdin.read().replace("%","%25").replace("\r","").replace("\n","%0A");print("::error title=失败日志::"+d)'; return 1; }; }
           run_logged pnpm tauri android init --ci
