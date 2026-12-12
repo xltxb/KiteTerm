@@ -359,13 +359,19 @@ command.run(session, command)
 
 ## 八、打包与分发
 
-- **随包分发**:用 Tauri 的 `bundle.externalBin`(sidecar)把 `kite` 打进安装包。Tauri 要求源文件按
-  目标三元组命名(如 `kite-aarch64-apple-darwin`),打包后在 macOS 位于 `KiteTerm.app/Contents/MacOS/kite`,
-  Windows 位于安装目录 `kite.exe`(具体落点**待核实**)。macOS 需与主程序一起签名 + hardened runtime + 公证;
-  Windows 一起做代码签名。
-- **PATH**:macOS 在设置页提供「安装命令行工具」,在 `~/.local/bin/kite` 建软链(不需管理员;若用户 PATH
-  里没有该目录则提示);Windows 的 NSIS/MSI 是否能可靠地追加 PATH 待核实,首版不改 PATH。
+- **随包分发**(#85 已实现):用 Tauri 的 `bundle.externalBin`(sidecar)把 `kite` 打进安装包。
+  - 打包命令是 `pnpm tauri:build`,它叠加 `src-tauri/tauri.sidecar.conf.json`:`beforeBuildCommand` 先跑
+    `scripts/buildKite.mjs`,按 `TAURI_ENV_TARGET_TRIPLE` 编出 `src-tauri/binaries/kite-<三元组>[.exe]`
+    (macOS 通用包两个架构各编一次再 `lipo`),再声明 `externalBin`。
+  - 不放进 `tauri.conf.json` 的原因:tauri-build 在**编译期**要求 sidecar 文件存在,放进去会让干净检出里的 `cargo test` 失败。
+  - 打包后 `kite` 在主程序旁边:macOS `KiteTerm.app/Contents/MacOS/kite`,Windows 安装目录 `kite.exe`,
+    Linux deb 为 `/usr/bin/kite`。桌面端运行时按「当前可执行文件的同级目录」找它。
+  - 签名:Tauri 打包时会连同 sidecar 一起签名(macOS 带 hardened runtime 并公证,Windows 代码签名),
+    前提是配好各自的签名身份 / 证书;**尚未**在 macOS / Windows 真机上核实。
+- **PATH**:设置页「安装命令行工具」(macOS / Linux)在 `~/.local/bin/kite` 建指向当前 `kite` 的软链,不需管理员;
+  已有指向旧位置的软链会被原子替换,同名普通文件不覆盖;该目录不在 PATH 里时提示怎么加。Windows 首版不改 PATH。
   **MCP 配置一律推荐写绝对路径**,不依赖 PATH(GUI 启动的工具常拿不到 shell 的 PATH)。
+  设置页「MCP 配置」按当前 `kite` 的实际路径生成下面三家的片段,可一键复制。
 - CLI 与桌面端版本:握手带 `protocol` 版本号;CLI 随 App 一起升级,正常不会错配。
 
 ### 各工具配置示例(2026-12-12 核实)

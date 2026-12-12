@@ -101,6 +101,8 @@ export function createTauriIpc(): KiteIpc {
     onMonitor: (cb) => sub<MonitorSample[]>("monitor://samples", cb),
 
     getSyncStatus: () => invoke("sync_status"),
+    identityInfo: () => invoke("identity_info"),
+    setSyncDeviceLabel: (name, kind) => invoke("sync_set_device_label", { name, kind }),
     getSyncConfig: () => invoke("sync_get_config"),
     saveSyncConfig: (cfg) => invoke("sync_save_config", { cfg }),
     syncNow: () => invoke("sync_now"),
@@ -152,6 +154,8 @@ export function createTauriIpc(): KiteIpc {
     bridgeScreenConsentRespond: (id, allow) => invoke("bridge_screen_consent_respond", { id, allow }),
     bridgeSetScreenPolicy: (policy) => invoke("bridge_set_screen_policy", { policy }),
     bridgeActivity: () => invoke("bridge_activity"),
+    bridgeCliInfo: () => invoke("bridge_cli_info"),
+    bridgeInstallCli: () => invoke("bridge_install_cli"),
     bridgeIdleReply: (reqId, error) => invoke("bridge_idle_reply", { reqId, error }),
     bridgeSetLease: (sessionId, on) => invoke("bridge_set_lease", { sessionId, on }),
     onBridgeIdleCheck: (cb) => sub("bridge://idle-check", cb),

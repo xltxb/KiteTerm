@@ -80,6 +80,72 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &st
     Ok(())
 }
 
+/// 个人空间的 space 取值。团队空间为 `team:<团队 id>`。
+pub const PERSONAL: &str = "personal";
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let found = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .any(|c| c.map(|name| name == column).unwrap_or(false));
+    Ok(found)
+}
+
+/// #95:按空间区分数据。实体表与 oplog 补 space 列(老数据落 personal);
+/// sync_versions / sync_cursors 的主键要带上 space,SQLite 改不了主键,只能建新表搬数据。
+/// 整体在一个事务里,中途失败不会留下半迁移的库;已迁移过的库直接跳过,可重复执行。
+fn migrate_spaces(conn: &Connection) -> Result<()> {
+    for t in ["hosts", "keys", "snippets", "groups", "oplog"] {
+        add_column_if_missing(conn, t, "space", "TEXT NOT NULL DEFAULT 'personal'")?;
+    }
+    if has_column(conn, "sync_versions", "space")? && has_column(conn, "sync_cursors", "space")? {
+        return Ok(());
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let r = (|| -> Result<()> {
+        if !has_column(conn, "sync_versions", "space")? {
+            conn.execute_batch(
+                r#"
+                CREATE TABLE sync_versions_v2 (
+                    space TEXT NOT NULL DEFAULT 'personal',
+                    entity TEXT NOT NULL, entity_id TEXT NOT NULL,
+                    lamport INTEGER NOT NULL, device_id TEXT NOT NULL, op TEXT NOT NULL,
+                    PRIMARY KEY (space, entity, entity_id)
+                );
+                INSERT INTO sync_versions_v2 (space, entity, entity_id, lamport, device_id, op)
+                    SELECT 'personal', entity, entity_id, lamport, device_id, op FROM sync_versions;
+                DROP TABLE sync_versions;
+                ALTER TABLE sync_versions_v2 RENAME TO sync_versions;
+                "#,
+            )?;
+        }
+        if !has_column(conn, "sync_cursors", "space")? {
+            conn.execute_batch(
+                r#"
+                CREATE TABLE sync_cursors_v2 (
+                    space TEXT NOT NULL DEFAULT 'personal',
+                    device_id TEXT NOT NULL, last_seq INTEGER NOT NULL,
+                    PRIMARY KEY (space, device_id)
+                );
+                INSERT INTO sync_cursors_v2 (space, device_id, last_seq)
+                    SELECT 'personal', device_id, last_seq FROM sync_cursors;
+                DROP TABLE sync_cursors;
+                ALTER TABLE sync_cursors_v2 RENAME TO sync_cursors;
+                "#,
+            )?;
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => conn.execute_batch("COMMIT")?,
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 impl Db {
     pub fn open(data_dir: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&data_dir)?;
@@ -137,13 +203,16 @@ impl Db {
             );
             -- 每台远端设备已拉取到的 seq 游标
             CREATE TABLE IF NOT EXISTS sync_cursors (
-                device_id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL
+                space TEXT NOT NULL DEFAULT 'personal',
+                device_id TEXT NOT NULL, last_seq INTEGER NOT NULL,
+                PRIMARY KEY (space, device_id)
             );
             -- 实体级版本(LWW 依据):最后一次变更的 lamport 与来源设备
             CREATE TABLE IF NOT EXISTS sync_versions (
+                space TEXT NOT NULL DEFAULT 'personal',
                 entity TEXT NOT NULL, entity_id TEXT NOT NULL,
                 lamport INTEGER NOT NULL, device_id TEXT NOT NULL, op TEXT NOT NULL,
-                PRIMARY KEY (entity, entity_id)
+                PRIMARY KEY (space, entity, entity_id)
             );
             -- 本机桥(kite 命令行 / MCP)已配对客户端:只存令牌哈希,不进云同步
             CREATE TABLE IF NOT EXISTS bridge_clients (
@@ -171,6 +240,7 @@ impl Db {
             "#,
         )?;
         add_column_if_missing(&conn, "certs", "owner_device_id", "TEXT NOT NULL DEFAULT ''")?;
+        migrate_spaces(&conn)?;
         let db = Self { conn: Mutex::new(conn), data_dir };
         db.seed_groups()?;
         db.ensure_device_id()?;
@@ -248,7 +318,7 @@ impl Db {
     // ---- groups ----
     pub fn list_groups(&self) -> Result<Vec<HostGroup>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT id, name, sort FROM groups ORDER BY sort")?;
+        let mut stmt = conn.prepare("SELECT id, name, sort FROM groups WHERE space = 'personal' ORDER BY sort")?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(HostGroup { id: r.get(0)?, name: r.get(1)?, sort: r.get(2)? })
@@ -834,6 +904,18 @@ impl Db {
         op: &str,
         payload: Option<String>,
     ) -> Result<i64> {
+        self.oplog_append_in(PERSONAL, entity, entity_id, op, payload)
+    }
+
+    /// 同 [`Self::oplog_append`],但记在指定空间(lamport 时钟全机共用)
+    pub fn oplog_append_in(
+        &self,
+        space: &str,
+        entity: &str,
+        entity_id: &str,
+        op: &str,
+        payload: Option<String>,
+    ) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
         let lamport: i64 = conn
             .query_row("SELECT value FROM kv WHERE key = 'lamport'", [], |r| {
@@ -853,27 +935,32 @@ impl Db {
             .optional()?
             .unwrap_or_default();
         conn.execute(
-            "INSERT INTO oplog (entity, entity_id, op, payload, lamport, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![entity, entity_id, op, payload, lamport, now()],
+            "INSERT INTO oplog (entity, entity_id, op, payload, lamport, created_at, space)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![entity, entity_id, op, payload, lamport, now(), space],
         )?;
         conn.execute(
-            "INSERT INTO sync_versions (entity, entity_id, lamport, device_id, op)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(entity, entity_id) DO UPDATE SET lamport=?3, device_id=?4, op=?5",
-            params![entity, entity_id, lamport, device, op],
+            "INSERT INTO sync_versions (entity, entity_id, lamport, device_id, op, space)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(space, entity, entity_id) DO UPDATE SET lamport=?3, device_id=?4, op=?5",
+            params![entity, entity_id, lamport, device, op, space],
         )?;
         Ok(lamport)
     }
 
     pub fn oplog_after(&self, seq: i64) -> Result<Vec<OplogRow>> {
+        self.oplog_after_in(PERSONAL, seq)
+    }
+
+    /// 指定空间里 seq 之后的本地变更(seq 全局递增,各空间各自断档)
+    pub fn oplog_after_in(&self, space: &str, seq: i64) -> Result<Vec<OplogRow>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT seq, entity, entity_id, op, payload, lamport, created_at
-             FROM oplog WHERE seq > ?1 ORDER BY seq",
+             FROM oplog WHERE seq > ?1 AND space = ?2 ORDER BY seq",
         )?;
         let rows = stmt
-            .query_map([seq], |r| {
+            .query_map(params![seq, space], |r| {
                 Ok(OplogRow {
                     seq: r.get(0)?,
                     entity: r.get(1)?,
@@ -889,11 +976,15 @@ impl Db {
     }
 
     pub fn cursor_get(&self, device_id: &str) -> Result<i64> {
+        self.cursor_get_in(PERSONAL, device_id)
+    }
+
+    pub fn cursor_get_in(&self, space: &str, device_id: &str) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
         Ok(conn
             .query_row(
-                "SELECT last_seq FROM sync_cursors WHERE device_id = ?1",
-                [device_id],
+                "SELECT last_seq FROM sync_cursors WHERE space = ?1 AND device_id = ?2",
+                params![space, device_id],
                 |r| r.get(0),
             )
             .optional()?
@@ -901,11 +992,15 @@ impl Db {
     }
 
     pub fn cursor_set(&self, device_id: &str, seq: i64) -> Result<()> {
+        self.cursor_set_in(PERSONAL, device_id, seq)
+    }
+
+    pub fn cursor_set_in(&self, space: &str, device_id: &str, seq: i64) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO sync_cursors (device_id, last_seq) VALUES (?1, ?2)
-             ON CONFLICT(device_id) DO UPDATE SET last_seq = ?2",
-            params![device_id, seq],
+            "INSERT INTO sync_cursors (space, device_id, last_seq) VALUES (?1, ?2, ?3)
+             ON CONFLICT(space, device_id) DO UPDATE SET last_seq = ?3",
+            params![space, device_id, seq],
         )?;
         Ok(())
     }
@@ -920,11 +1015,25 @@ impl Db {
         device_id: &str,
         op: &str,
     ) -> Result<bool> {
+        self.version_accept_remote_in(PERSONAL, entity, entity_id, lamport, device_id, op)
+    }
+
+    /// 同 [`Self::version_accept_remote`],版本按空间各自记录
+    pub fn version_accept_remote_in(
+        &self,
+        space: &str,
+        entity: &str,
+        entity_id: &str,
+        lamport: i64,
+        device_id: &str,
+        op: &str,
+    ) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let cur: Option<(i64, String)> = conn
             .query_row(
-                "SELECT lamport, device_id FROM sync_versions WHERE entity = ?1 AND entity_id = ?2",
-                params![entity, entity_id],
+                "SELECT lamport, device_id FROM sync_versions
+                 WHERE space = ?1 AND entity = ?2 AND entity_id = ?3",
+                params![space, entity, entity_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
@@ -934,10 +1043,10 @@ impl Db {
         };
         if accept {
             conn.execute(
-                "INSERT INTO sync_versions (entity, entity_id, lamport, device_id, op)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(entity, entity_id) DO UPDATE SET lamport=?3, device_id=?4, op=?5",
-                params![entity, entity_id, lamport, device_id, op],
+                "INSERT INTO sync_versions (entity, entity_id, lamport, device_id, op, space)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(space, entity, entity_id) DO UPDATE SET lamport=?3, device_id=?4, op=?5",
+                params![entity, entity_id, lamport, device_id, op, space],
             )?;
             // lamport 时钟对齐:local = max(local, remote)
             let local: i64 = conn
@@ -974,7 +1083,8 @@ impl Db {
     pub fn list_sync_versions(&self) -> Result<Vec<(String, String, i64, String, String)>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT entity, entity_id, lamport, device_id, op FROM sync_versions ORDER BY entity, entity_id",
+            "SELECT entity, entity_id, lamport, device_id, op FROM sync_versions
+             WHERE space = 'personal' ORDER BY entity, entity_id",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -1074,7 +1184,11 @@ impl Db {
     pub fn group_by_name_or_create(&self, name: &str) -> Result<String> {
         if name.is_empty() {
             let conn = self.conn.lock().unwrap();
-            return Ok(conn.query_row("SELECT id FROM groups ORDER BY sort LIMIT 1", [], |r| r.get(0))?);
+            return Ok(conn.query_row(
+                "SELECT id FROM groups WHERE space = 'personal' ORDER BY sort LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?);
         }
         if let Some(g) = self.list_groups()?.into_iter().find(|g| g.name == name) {
             return Ok(g.id);
@@ -1157,9 +1271,9 @@ impl Db {
             // 分组以名字为 entity_id;仅删空分组,避免把本机仍在用的分组删掉
             "group" => {
                 conn.execute(
-                    "DELETE FROM groups WHERE name = ?1
+                    "DELETE FROM groups WHERE name = ?1 AND space = 'personal'
                      AND id NOT IN (SELECT DISTINCT group_id FROM hosts)
-                     AND (SELECT COUNT(*) FROM groups) > 1",
+                     AND (SELECT COUNT(*) FROM groups WHERE space = 'personal') > 1",
                     [entity_id],
                 )?;
             }
@@ -1410,5 +1524,151 @@ mod tests {
         let n = ops.len();
         db.bootstrap_oplog().unwrap();
         assert_eq!(db.oplog_after(0).unwrap().len(), n, "cert bootstrap 只能跑一次");
+    }
+}
+
+/// #95:按空间区分的本地库迁移。老库(无 space 列、旧主键)打开后数据全在 personal,
+/// 游标与版本不丢,重复打开幂等;团队空间的版本 / 游标 / oplog 与个人互不干扰。
+#[cfg(test)]
+mod space_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("kite-space-test/{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// 造一个升级前的老库:旧表结构 + 一些同步状态
+    fn old_db(dir: &Path) {
+        let c = Connection::open(dir.join("kite.db")).unwrap();
+        c.execute_batch(
+            r#"
+            CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE groups (id TEXT PRIMARY KEY, name TEXT NOT NULL, sort INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE hosts (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, addr TEXT NOT NULL,
+                port INTEGER NOT NULL DEFAULT 22, user TEXT NOT NULL,
+                group_id TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '[]',
+                key_id TEXT, last_connected_at TEXT, sort INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE snippets (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, command TEXT NOT NULL,
+                tags TEXT NOT NULL DEFAULT '[]', use_count INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE oplog (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                entity TEXT NOT NULL, entity_id TEXT NOT NULL,
+                op TEXT NOT NULL, payload TEXT,
+                lamport INTEGER NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE TABLE sync_cursors (device_id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL);
+            CREATE TABLE sync_versions (
+                entity TEXT NOT NULL, entity_id TEXT NOT NULL,
+                lamport INTEGER NOT NULL, device_id TEXT NOT NULL, op TEXT NOT NULL,
+                PRIMARY KEY (entity, entity_id)
+            );
+            INSERT INTO kv VALUES ('device_id', 'dev-me'), ('lamport', '7');
+            INSERT INTO groups VALUES ('g1', '生产 PRODUCTION', 0);
+            INSERT INTO hosts (id, name, addr, user, group_id, updated_at) VALUES ('h1', 'web', '10.0.0.1', 'root', 'g1', 'x');
+            INSERT INTO snippets (id, name, command, updated_at) VALUES ('s1', 'df', 'df -h', 'x');
+            INSERT INTO oplog (entity, entity_id, op, payload, lamport, created_at) VALUES ('snippet', 's1', 'put', '{}', 7, 'x');
+            INSERT INTO sync_cursors VALUES ('dev-other', 42);
+            INSERT INTO sync_versions VALUES ('host', 'h1', 5, 'dev-other', 'put');
+            "#,
+        )
+        .unwrap();
+    }
+
+    fn col_values(db: &Db, table: &str) -> Vec<String> {
+        let c = db.conn.lock().unwrap();
+        let mut st = c.prepare(&format!("SELECT space FROM {table}")).unwrap();
+        st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(|v| v.unwrap()).collect()
+    }
+
+    #[test]
+    fn 老库升级后数据全在个人空间_游标版本不丢() {
+        let dir = tmp("upgrade");
+        old_db(&dir);
+        let db = Db::open(dir.clone()).unwrap();
+        for t in ["hosts", "snippets", "groups", "oplog", "sync_cursors", "sync_versions"] {
+            let v = col_values(&db, t);
+            assert!(!v.is_empty() && v.iter().all(|s| s == "personal"), "{t}: {v:?}");
+        }
+        assert_eq!(db.cursor_get("dev-other").unwrap(), 42);
+        // 老版本 lamport 5 仍在:更旧的远端条目被拒,更新的接受
+        assert!(!db.version_accept_remote("host", "h1", 4, "dev-other", "put").unwrap());
+        assert!(db.version_accept_remote("host", "h1", 6, "dev-other", "put").unwrap());
+        assert_eq!(db.oplog_after(0).unwrap().len(), 1);
+        assert_eq!(db.list_hosts().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn 重复打开幂等() {
+        let dir = tmp("idem");
+        old_db(&dir);
+        drop(Db::open(dir.clone()).unwrap());
+        let db = Db::open(dir.clone()).unwrap();
+        assert_eq!(db.cursor_get("dev-other").unwrap(), 42);
+        assert_eq!(col_values(&db, "sync_versions").len(), 1);
+        assert_eq!(col_values(&db, "sync_cursors").len(), 1);
+        drop(db);
+        // 全新库也能直接打开两次
+        let fresh = tmp("idem-fresh");
+        drop(Db::open(fresh.clone()).unwrap());
+        Db::open(fresh).unwrap();
+    }
+
+    #[test]
+    fn 团队空间的版本与个人互不干扰() {
+        let db = Db::open(tmp("versions")).unwrap();
+        assert!(db.version_accept_remote_in("team:t1", "host", "h1", 10, "d", "put").unwrap());
+        // 同一 entity_id 在个人空间仍是全新的
+        assert!(db.version_accept_remote("host", "h1", 1, "d", "put").unwrap());
+        assert!(!db.version_accept_remote_in("team:t1", "host", "h1", 9, "d", "put").unwrap());
+        assert!(!db.version_accept_remote("host", "h1", 1, "d", "put").unwrap());
+        assert_eq!(db.list_sync_versions().unwrap().len(), 1, "快照只取个人空间");
+    }
+
+    #[test]
+    fn 团队空间的游标与个人互不干扰() {
+        let db = Db::open(tmp("cursors")).unwrap();
+        db.cursor_set("dev-a", 5).unwrap();
+        db.cursor_set_in("team:t1", "u1/dev-a", 9).unwrap();
+        db.cursor_set_in("team:t1", "dev-a", 3).unwrap();
+        assert_eq!(db.cursor_get("dev-a").unwrap(), 5);
+        assert_eq!(db.cursor_get_in("team:t1", "dev-a").unwrap(), 3);
+        assert_eq!(db.cursor_get_in("team:t1", "u1/dev-a").unwrap(), 9);
+        assert_eq!(db.cursor_get_in("team:t2", "dev-a").unwrap(), 0);
+    }
+
+    #[test]
+    fn 个人推送只取个人空间的_oplog() {
+        let db = Db::open(tmp("oplog")).unwrap();
+        db.oplog_append("snippet", "s1", "put", Some("{}".into())).unwrap();
+        db.oplog_append_in("team:t1", "snippet", "s2", "put", Some("{}".into())).unwrap();
+        let mine: Vec<String> = db.oplog_after(0).unwrap().into_iter().map(|r| r.entity_id).collect();
+        assert_eq!(mine, vec!["s1"]);
+        let team: Vec<String> = db.oplog_after_in("team:t1", 0).unwrap().into_iter().map(|r| r.entity_id).collect();
+        assert_eq!(team, vec!["s2"]);
+        // 团队条目的版本记在团队空间
+        assert!(!db.version_accept_remote_in("team:t1", "snippet", "s2", 1, "zz", "put").unwrap());
+        assert!(db.version_accept_remote("snippet", "s2", 1, "zz", "put").unwrap());
+    }
+
+    #[test]
+    fn 按名找分组只在个人空间里找() {
+        let db = Db::open(tmp("groups")).unwrap();
+        {
+            let c = db.conn.lock().unwrap();
+            c.execute("INSERT INTO groups (id, name, sort, space) VALUES ('tg', '团队组', 9, 'team:t1')", []).unwrap();
+        }
+        let id = db.group_by_name_or_create("团队组").unwrap();
+        assert_ne!(id, "tg", "团队的同名分组不是个人分组");
+        assert_eq!(db.group_by_name_or_create("团队组").unwrap(), id);
     }
 }

@@ -12,6 +12,8 @@ interface SyncState {
   syncNow: () => Promise<void>;
   /** 具备同步条件时后台跑一次同步;不具备或失败都静默,用户仍可手动重试 */
   autoSync: () => Promise<void>;
+  /** 改本机在设备列表里的名字(空串恢复默认);改完后台同步一次写回 manifest */
+  renameDevice: (name: string) => Promise<void>;
   saveConfig: (cfg: SyncConfig & { secretKey?: string; masterPassword?: string }) => Promise<void>;
   setScope: (key: keyof SyncConfig["scopes"], on: boolean) => Promise<void>;
   login: (email: string, password: string, totp?: string) => Promise<void>;
@@ -84,6 +86,11 @@ export const useSyncStore = create<SyncState>((set, get) => ({
       // 放在 finally:中途失败时可能已应用了一部分远端条目,那些同样要显示出来。
       await useDataStore.getState().load();
     }
+  },
+  renameDevice: async (name) => {
+    await ipc.setSyncDeviceLabel(name);
+    set({ status: await ipc.getSyncStatus() });
+    void get().autoSync();
   },
   autoSync: async () => {
     // 未登录、平台停用同步、或本机还没设主密码时,configured 为 false,直接跳过

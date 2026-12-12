@@ -1,13 +1,15 @@
 //! 云同步 v2:oplog 增量同步(文档 3.5)。
 //!
-//! 桶内布局:
-//!   manifest.json                 设备清单(明文 JSON;文档要求密文+If-Match,标记为后续)
+//! 桶内布局(都在用户前缀 `users/{id}` 下):
+//!   manifest.json                 设备清单(主密钥加密;If-Match / If-None-Match 乐观锁)
 //!   oplog/{device_id}/{seq}.bin   逐条 XChaCha20-Poly1305 密文,AAD 绑定对象路径防重放/错位;
 //!                                 seq 零填充保证 LIST 字典序 == 数值序;append-only
+//!   snapshot/{lamport}.bin        压实快照:早于阈值且已应用的 oplog 并入后删除,只留最新一份
+//!   recordings/{id}.cast|.meta    录制(独立推拉)
 //!
 //! 拉取:LIST 其他设备前缀,按本地游标(sync_cursors)增量下载;
 //! 合并:实体级 LWW —— lamport 时钟决胜,持平比 device_id;删除为墓碑条目。
-//! 压实(30 天前 oplog → snapshot)与墓碑清理:后续版本。
+//! 存储经 `sync_store::ObjectStore` 抽象:线上是 S3,测试用 `MemStore`。
 
 use std::sync::Arc;
 
@@ -17,6 +19,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::XChaCha20Poly1305;
 use s3::creds::Credentials;
 use s3::{Bucket, Region};
+use crate::sync_store::{ObjectStore, PutCond, S3Store, StoreError};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
@@ -181,10 +184,16 @@ pub fn get_status(db: &Db) -> Result<SyncStatus> {
         .map(|m| m.devices)
         .unwrap_or_default();
     let me = db.device_id();
+    let (my_name, my_kind) = device_label(db);
     let devices = devices
         .into_iter()
         .map(|mut d| {
             d.current = d.id == me;
+            if d.current {
+                // 本机名字 / 类型以本地设置为准,不必等下次同步写回 manifest
+                d.name = my_name.clone();
+                d.kind = my_kind.clone();
+            }
             d
         })
         .collect();
@@ -228,7 +237,7 @@ fn master_cipher(db: &Db, vault: &Vault) -> Result<XChaCha20Poly1305> {
     Ok(XChaCha20Poly1305::new((&mk).into()))
 }
 
-fn seal(cipher: &XChaCha20Poly1305, plain: &[u8], aad: &str) -> Result<Vec<u8>> {
+pub(crate) fn seal(cipher: &XChaCha20Poly1305, plain: &[u8], aad: &str) -> Result<Vec<u8>> {
     use chacha20poly1305::aead::AeadCore;
     let nonce = XChaCha20Poly1305::generate_nonce(&mut chacha20poly1305::aead::OsRng);
     let ct = cipher
@@ -239,7 +248,7 @@ fn seal(cipher: &XChaCha20Poly1305, plain: &[u8], aad: &str) -> Result<Vec<u8>> 
     Ok(out)
 }
 
-fn unseal(cipher: &XChaCha20Poly1305, blob: &[u8], aad: &str) -> Result<Vec<u8>> {
+pub(crate) fn unseal(cipher: &XChaCha20Poly1305, blob: &[u8], aad: &str) -> Result<Vec<u8>> {
     if blob.len() < 24 {
         return Err(AppError("密文格式错误".into()));
     }
@@ -564,22 +573,20 @@ fn build_snapshot(
 async fn pull_snapshot(
     db: &Db,
     vault: &Vault,
-    bucket: &Bucket,
+    store: &impl ObjectStore,
     cipher: &XChaCha20Poly1305,
     cfg: &SyncConfig,
     flags: &crate::features::Features,
     prefix: &str,
 ) -> Result<()> {
     let snap_prefix = format!("{prefix}/snapshot/");
-    let Ok(pages) = bucket.list(snap_prefix.clone(), None).await else { return Ok(()) };
+    let Ok(objs) = store.list(&snap_prefix).await else { return Ok(()) };
     let mut best: Option<(i64, String)> = None;
-    for page in pages {
-        for obj in page.contents {
-            let Some(rest) = obj.key.strip_prefix(&snap_prefix) else { continue };
-            let Ok(lamport) = rest.trim_end_matches(".bin").parse::<i64>() else { continue };
-            if best.as_ref().map(|(l, _)| lamport > *l).unwrap_or(true) {
-                best = Some((lamport, obj.key.clone()));
-            }
+    for obj in objs {
+        let Some(rest) = obj.key.strip_prefix(&snap_prefix) else { continue };
+        let Ok(lamport) = rest.trim_end_matches(".bin").parse::<i64>() else { continue };
+        if best.as_ref().map(|(l, _)| lamport > *l).unwrap_or(true) {
+            best = Some((lamport, obj.key.clone()));
         }
     }
     let Some((lamport, key)) = best else { return Ok(()) };
@@ -587,11 +594,12 @@ async fn pull_snapshot(
     if lamport <= seen {
         return Ok(());
     }
-    let resp = bucket
-        .get_object(&key)
+    let (bytes, _) = store
+        .get(&key)
         .await
-        .map_err(|e| AppError(format!("下载快照失败: {e}")))?;
-    let plain = unseal(cipher, resp.bytes(), &key)?;
+        .map_err(|e| AppError(format!("下载快照失败: {e}")))?
+        .ok_or_else(|| AppError("下载快照失败: 对象已不存在".into()))?;
+    let plain = unseal(cipher, &bytes, &key)?;
     let mut snap: Snapshot = serde_json::from_slice(&plain)?;
     snap.entries.sort_by_key(|e| e.lamport); // 兼容旧版未排序的快照
     for wire in &snap.entries {
@@ -621,15 +629,16 @@ async fn pull_snapshot(
 async fn maybe_compact(
     db: &Db,
     vault: &Vault,
-    bucket: &Bucket,
+    store: &impl ObjectStore,
     cipher: &XChaCha20Poly1305,
     cfg: &SyncConfig,
     flags: &crate::features::Features,
     prefix: &str,
     me: &str,
     objects: Vec<(String, i64, String, String)>,
+    max_age_secs: i64,
 ) -> Result<()> {
-    let cutoff = chrono::Utc::now() - chrono::Duration::seconds(compact_max_age_secs());
+    let cutoff = chrono::Utc::now() - chrono::Duration::seconds(max_age_secs);
     let pushed: i64 = db.kv_get(KV_PUSHED)?.and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut candidates = Vec::new();
     for (dev, seq, key, last_modified) in objects {
@@ -648,20 +657,18 @@ async fn maybe_compact(
     let snapshot = build_snapshot(db, vault, cfg, flags)?;
     let snap_key = format!("{prefix}/snapshot/{:020}.bin", snapshot.lamport);
     let blob = seal(cipher, &serde_json::to_vec(&snapshot)?, &snap_key)?;
-    bucket
-        .put_object(&snap_key, &blob)
+    store
+        .put(&snap_key, blob, PutCond::None)
         .await
         .map_err(|e| AppError(format!("上传快照失败: {e}")))?;
     for key in &candidates {
-        let _ = bucket.delete_object(key).await;
+        let _ = store.delete(key).await;
     }
     // 只保留最新快照(按零填充文件名字典序比较)
-    if let Ok(pages) = bucket.list(format!("{prefix}/snapshot/"), None).await {
-        for page in pages {
-            for obj in page.contents {
-                if obj.key.as_str() < snap_key.as_str() {
-                    let _ = bucket.delete_object(&obj.key).await;
-                }
+    if let Ok(objs) = store.list(&format!("{prefix}/snapshot/")).await {
+        for obj in objs {
+            if obj.key.as_str() < snap_key.as_str() {
+                let _ = store.delete(&obj.key).await;
             }
         }
     }
@@ -690,9 +697,89 @@ pub async fn sync_now(app: AppHandle, db: Arc<Db>, vault: Arc<Vault>) -> Result<
     result
 }
 
+const KV_DEVICE_NAME: &str = "sync_device_name";
+const KV_DEVICE_KIND: &str = "sync_device_kind";
+const DEVICE_KINDS: [&str; 4] = ["laptop", "desktop", "phone", "tablet"];
+const DEVICE_NAME_MAX: usize = 40;
+
+/// 设备清单里显示的名字与类型。名字:用户设置的优先,否则主机名(iOS 16+ 读不到用户起的
+/// 设备名,只能让用户自己填);类型:用户设置的优先,否则按平台(移动端 phone,桌面 laptop)。
+pub fn device_label(db: &Db) -> (String, String) {
+    let name = db
+        .kv_get(KV_DEVICE_NAME)
+        .ok()
+        .flatten()
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| whoami::fallible::hostname().unwrap_or_else(|_| "此设备".into()));
+    let kind = db
+        .kv_get(KV_DEVICE_KIND)
+        .ok()
+        .flatten()
+        .filter(|k| DEVICE_KINDS.contains(&k.as_str()))
+        .unwrap_or_else(|| if cfg!(mobile) { "phone" } else { "laptop" }.into());
+    (name, kind)
+}
+
+/// 设置设备名 / 类型;传 None 表示不改。名字去首尾空白、截到 40 字,空串表示恢复默认。
+pub fn set_device_label(db: &Db, name: Option<&str>, kind: Option<&str>) -> Result<()> {
+    if let Some(k) = kind {
+        if !DEVICE_KINDS.contains(&k) {
+            return Err(AppError(format!("不认识的设备类型: {k}")));
+        }
+    }
+    if let Some(n) = name {
+        let n: String = n.trim().chars().take(DEVICE_NAME_MAX).collect();
+        db.kv_set(KV_DEVICE_NAME, &n)?;
+    }
+    if let Some(k) = kind {
+        db.kv_set(KV_DEVICE_KIND, k)?;
+    }
+    Ok(())
+}
+
+/// 一次 `sync_space` 的可调参数
+#[derive(Debug, Clone)]
+pub struct SyncOpts {
+    /// 压实阈值(秒):早于它且本机已应用的 oplog 并入快照
+    pub compact_max_age_secs: i64,
+    /// 存储不支持条件写时,manifest 是否允许降级为无条件覆盖。
+    /// 个人空间允许(兼容老存储);团队空间必须禁止(设计文档「团队 manifest 禁止降级」)。
+    pub allow_unconditional_manifest: bool,
+    /// 是否确保并同步身份密钥(团队空间的前提;受平台 team_vault 开关控制)
+    pub identity: bool,
+}
+
+impl SyncOpts {
+    pub fn personal() -> Self {
+        SyncOpts {
+            compact_max_age_secs: compact_max_age_secs(),
+            allow_unconditional_manifest: true,
+            identity: false,
+        }
+    }
+}
+
 /// 无 UI 依赖的一次完整推拉(集成测试亦复用)
 pub async fn sync_once(db: &Db, vault: &Vault) -> Result<()> {
-    let (bucket, cfg, prefix) = open_bucket(db, vault).await?;
+    let (bucket, _cfg, prefix) = open_bucket(db, vault).await?;
+    // 移动端:rust-s3 自己的 TLS 读系统证书库,iOS / Android 上为空 —— 改走预签名 + reqwest
+    #[cfg(mobile)]
+    let store = crate::sync_store::PresignedS3Store::new(bucket).map_err(|e| AppError(e.to_string()))?;
+    #[cfg(not(mobile))]
+    let store = S3Store(bucket);
+    let opts = SyncOpts { identity: crate::features::cached(db).team_vault, ..SyncOpts::personal() };
+    sync_space(db, vault, &store, &prefix, &opts).await
+}
+
+/// 在一个空间(对象前缀)上做一次完整推拉。存储经 `ObjectStore` 抽象,测试可换成 `MemStore`。
+pub async fn sync_space(
+    db: &Db,
+    vault: &Vault,
+    store: &impl ObjectStore,
+    prefix: &str,
+    opts: &SyncOpts,
+) -> Result<()> {
+    let cfg = get_config(db)?;
     let cipher = master_cipher(db, vault)?;
     let me = db.device_id();
     let flags = crate::features::cached(db);
@@ -721,10 +808,10 @@ pub async fn sync_once(db: &Db, vault: &Vault) -> Result<()> {
     for row in db.oplog_after(pushed)? {
         if scope_allows(&cfg, &flags, &row.entity) {
             let wire = to_wire(vault, &me, &row)?;
-            let key = oplog_object_key(&prefix, &me, row.seq);
+            let key = oplog_object_key(prefix, &me, row.seq);
             let blob = seal(&cipher, &serde_json::to_vec(&wire)?, &key)?;
-            bucket
-                .put_object(&key, &blob)
+            store
+                .put(&key, blob, PutCond::None)
                 .await
                 .map_err(|e| AppError(format!("上传 {key} 失败: {e}")))?;
         }
@@ -733,18 +820,17 @@ pub async fn sync_once(db: &Db, vault: &Vault) -> Result<()> {
 
     // ---- manifest:设备清单(主密钥加密;If-Match 乐观锁,冲突重读重算)----
     let manifest_key = format!("{prefix}/manifest.json");
-    let host_name = whoami::fallible::hostname().unwrap_or_else(|_| "此设备".into());
+    let (host_name, device_kind) = device_label(db);
     let mut manifest_saved = false;
     for attempt in 0..3 {
         let (mut manifest, etag): (Manifest, Option<String>) =
-            match bucket.get_object(&manifest_key).await {
-                Ok(resp) if resp.status_code() == 200 => {
-                    let etag = resp.headers().get("etag").cloned();
-                    let m = unseal(&cipher, resp.bytes(), &manifest_key)
+            match store.get(&manifest_key).await {
+                Ok(Some((bytes, etag))) => {
+                    let m = unseal(&cipher, &bytes, &manifest_key)
                         .ok()
                         .and_then(|p| serde_json::from_slice(&p).ok())
                         // 兼容旧版明文 manifest(首次升级后即改写为密文)
-                        .or_else(|| serde_json::from_slice(resp.bytes()).ok())
+                        .or_else(|| serde_json::from_slice(&bytes).ok())
                         .unwrap_or_default();
                     (m, etag)
                 }
@@ -755,37 +841,33 @@ pub async fn sync_once(db: &Db, vault: &Vault) -> Result<()> {
         manifest.devices.push(SyncDevice {
             id: me.clone(),
             name: host_name.clone(),
-            kind: "laptop".into(),
+            kind: device_kind.clone(),
             last_seen_at: now.clone(),
             current: false,
         });
         manifest.updated_at = now;
         let blob = seal(&cipher, &serde_json::to_vec(&manifest)?, &manifest_key)?;
         // If-Match 已有版本 / If-None-Match 首建,防并发写相互覆盖
-        let mut headers = http::HeaderMap::new();
-        if let Some(tag) = &etag {
-            if let Ok(v) = tag.parse() {
-                headers.insert(http::header::IF_MATCH, v);
-            }
-        } else {
-            headers.insert(http::header::IF_NONE_MATCH, "*".parse().unwrap());
-        }
-        let cond_bucket = bucket
-            .with_extra_headers(headers)
-            .map_err(|e| AppError(format!("构造条件写失败: {e}")))?;
-        match cond_bucket.put_object(&manifest_key, &blob).await {
+        let cond = match &etag {
+            Some(tag) => PutCond::IfMatch(tag.clone()),
+            None => PutCond::IfNoneMatch,
+        };
+        match store.put(&manifest_key, blob.clone(), cond).await {
             Ok(_) => {
                 db.kv_set("sync_manifest", &serde_json::to_string(&manifest)?)?;
                 manifest_saved = true;
                 break;
             }
-            Err(s3::error::S3Error::HttpFailWithBody(412 | 409, _)) if attempt < 2 => {
+            Err(StoreError::Precondition) if attempt < 2 => {
                 continue; // 并发写冲突:重读重算
             }
-            Err(s3::error::S3Error::HttpFailWithBody(501 | 400, _)) => {
+            Err(StoreError::Unsupported) if !opts.allow_unconditional_manifest => {
+                return Err(AppError("存储不支持条件写,此空间不允许降级覆盖 manifest".into()));
+            }
+            Err(StoreError::Unsupported) => {
                 // 存储不支持条件写:降级为无条件覆盖
-                bucket
-                    .put_object(&manifest_key, &blob)
+                store
+                    .put(&manifest_key, blob, PutCond::None)
                     .await
                     .map_err(|e| AppError(format!("上传 manifest 失败: {e}")))?;
                 db.kv_set("sync_manifest", &serde_json::to_string(&manifest)?)?;
@@ -799,44 +881,50 @@ pub async fn sync_once(db: &Db, vault: &Vault) -> Result<()> {
         return Err(AppError("manifest 并发冲突重试仍失败".into()));
     }
 
+    // ---- 身份密钥:随个人空间同步(团队空间的前提)----
+    if opts.identity {
+        crate::identity::ensure(db, vault, store, prefix, &cipher).await?;
+    }
+
     // ---- 快照引导:先应用最新压实快照(新设备快速引导 / 补齐被压实历史)----
-    pull_snapshot(db, vault, &bucket, &cipher, &cfg, &flags, &prefix).await?;
+    pull_snapshot(db, vault, store, &cipher, &cfg, &flags, prefix).await?;
 
     // ---- pull:其他设备前缀,按游标增量下载并 LWW 合并 ----
     let list_prefix = format!("{prefix}/oplog/");
-    let listing = bucket
-        .list(list_prefix.clone(), None)
+    let listing = store
+        .list(&list_prefix)
         .await
         .map_err(|e| AppError(format!("列举 oplog 失败: {e}")))?;
     // pending:(device, seq, object_key) 游标之后待应用;seen:全部对象(压实判定用)
     let mut pending: Vec<(String, i64, String)> = Vec::new();
     let mut seen_objects: Vec<(String, i64, String, String)> = Vec::new();
-    for page in listing {
-        for obj in page.contents {
-            let Some(rest) = obj.key.strip_prefix(&list_prefix) else { continue };
-            let parts: Vec<&str> = rest.split('/').collect();
-            if parts.len() != 2 {
-                continue;
-            }
-            let dev = parts[0].to_string();
-            let Ok(seq) = parts[1].trim_end_matches(".bin").parse::<i64>() else { continue };
-            seen_objects.push((dev.clone(), seq, obj.key.clone(), obj.last_modified.clone()));
-            if dev == me {
-                continue;
-            }
-            if seq > db.cursor_get(&dev)? {
-                pending.push((dev, seq, obj.key.clone()));
-            }
+    for obj in listing {
+        let Some(rest) = obj.key.strip_prefix(&list_prefix) else { continue };
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() != 2 {
+            continue;
+        }
+        let dev = parts[0].to_string();
+        let Ok(seq) = parts[1].trim_end_matches(".bin").parse::<i64>() else { continue };
+        seen_objects.push((dev.clone(), seq, obj.key.clone(), obj.last_modified.clone()));
+        if dev == me {
+            continue;
+        }
+        if seq > db.cursor_get(&dev)? {
+            pending.push((dev, seq, obj.key.clone()));
         }
     }
     // 同设备内按 seq 升序应用
     pending.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
     for (dev, seq, key) in pending {
-        let resp = bucket
-            .get_object(&key)
+        let Some((bytes, _)) = store
+            .get(&key)
             .await
-            .map_err(|e| AppError(format!("下载 {key} 失败: {e}")))?;
-        match unseal(&cipher, resp.bytes(), &key)
+            .map_err(|e| AppError(format!("下载 {key} 失败: {e}")))?
+        else {
+            continue; // 列举后被压实删除:下轮从快照补
+        };
+        match unseal(&cipher, &bytes, &key)
             .and_then(|plain| serde_json::from_slice::<WireOp>(&plain).map_err(Into::into))
         {
             Ok(wire) => {
@@ -864,10 +952,13 @@ pub async fn sync_once(db: &Db, vault: &Vault) -> Result<()> {
     }
 
     // ---- 录制:与 oplog 无关的独立推拉(受同步范围与平台开关双重约束)----
-    sync_recordings(db, &bucket, &cipher, &cfg, &flags, &prefix).await?;
+    sync_recordings(db, store, &cipher, &cfg, &flags, prefix).await?;
 
     // ---- 压实:早于阈值且已应用的条目并入快照后删除(文档 3.5)----
-    maybe_compact(db, vault, &bucket, &cipher, &cfg, &flags, &prefix, &me, seen_objects).await?;
+    maybe_compact(
+        db, vault, store, &cipher, &cfg, &flags, prefix, &me, seen_objects, opts.compact_max_age_secs,
+    )
+    .await?;
     Ok(())
 }
 
@@ -875,7 +966,7 @@ pub async fn sync_once(db: &Db, vault: &Vault) -> Result<()> {
 /// 推:本地 sync_enabled 且未上传过(kv rec_pushed_{id})的 .cast + .meta;
 /// 拉:桶里有 .meta 而本地没有该 id 的,下载 .cast 到 data_dir/recordings/ 并入库。
 async fn sync_recordings(
-    db: &Db, bucket: &Bucket, cipher: &XChaCha20Poly1305, cfg: &SyncConfig,
+    db: &Db, store: &impl ObjectStore, cipher: &XChaCha20Poly1305, cfg: &SyncConfig,
     flags: &crate::features::Features, prefix: &str,
 ) -> Result<()> {
     if !cfg.scopes.recordings || !flags.recording_sync {
@@ -896,29 +987,29 @@ async fn sync_recordings(
         let meta_key = format!("{prefix}/recordings/{id}.meta");
         let (host, name, dur, started) = metas.get(&id).cloned().unwrap_or_default();
         let meta = serde_json::json!({ "id": id, "sessionHost": host, "name": name, "durationMs": dur, "startedAt": started });
-        bucket.put_object(&cast_key, &seal(cipher, &bytes, &cast_key)?).await
+        store.put(&cast_key, seal(cipher, &bytes, &cast_key)?, PutCond::None).await
             .map_err(|e| AppError(format!("上传录制 {id} 失败: {e}")))?;
-        bucket.put_object(&meta_key, &seal(cipher, &serde_json::to_vec(&meta)?, &meta_key)?).await
+        store.put(&meta_key, seal(cipher, &serde_json::to_vec(&meta)?, &meta_key)?, PutCond::None).await
             .map_err(|e| AppError(format!("上传录制元数据 {id} 失败: {e}")))?;
         db.kv_set(&mark, "1")?;
     }
     let list_prefix = format!("{prefix}/recordings/");
-    let listing = bucket.list(list_prefix.clone(), None).await
+    let listing = store.list(&list_prefix).await
         .map_err(|e| AppError(format!("列举录制失败: {e}")))?;
-    for page in listing {
-        for obj in page.contents {
+    {
+        for obj in listing {
             let Some(id) = obj.key.strip_prefix(&list_prefix).and_then(|k| k.strip_suffix(".meta")) else { continue };
             // 防御性校验:白名单放行(字母数字/-/_),避免路径分隔符/上跳等字符
             // 让下面的 dir.join 逃逸出 recordings 目录
             if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { continue; }
             if db.recording_exists(id)? { continue; }
             // 单条对象缺失/网络错误不该把整轮同步 Err 掉(否则后面的 maybe_compact 永远跑不到)
-            let Ok(meta_resp) = bucket.get_object(&obj.key).await else { continue };
-            let Ok(meta) = unseal(cipher, meta_resp.bytes(), &obj.key)
+            let Ok(Some((meta_bytes, _))) = store.get(&obj.key).await else { continue };
+            let Ok(meta) = unseal(cipher, &meta_bytes, &obj.key)
                 .and_then(|p| serde_json::from_slice::<serde_json::Value>(&p).map_err(Into::into)) else { continue };
             let cast_key = format!("{list_prefix}{id}.cast");
-            let Ok(cast_resp) = bucket.get_object(&cast_key).await else { continue };
-            let Ok(plain) = unseal(cipher, cast_resp.bytes(), &cast_key) else { continue };
+            let Ok(Some((cast_bytes, _))) = store.get(&cast_key).await else { continue };
+            let Ok(plain) = unseal(cipher, &cast_bytes, &cast_key) else { continue };
             let local = dir.join(format!("{id}.cast"));
             std::fs::write(&local, plain)?;
             db.insert_recording_with_id(
@@ -1212,5 +1303,351 @@ mod tests {
         // 墓碑按 entity_id 删得掉
         db.delete_entity_raw("cert", "c9").unwrap();
         assert!(db.get_cert_full("c9").is_err());
+    }
+}
+
+/// #94:同步存储抽象 —— MemStore 上跑真实的 sync_space,不需要 MinIO / 平台。
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+    use crate::models::SnippetInput;
+    use crate::sync_store::{MemStore, ObjectStore, PutCond, StoreError};
+
+    const MK: [u8; 32] = [5u8; 32];
+
+    fn device(name: &str, dev_key: u8) -> (Db, Vault) {
+        let dir = std::env::temp_dir().join(format!("kite-store-test/{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(dir).unwrap();
+        let v = Vault::with_device_key(&[dev_key; 32], &db.data_dir);
+        db.kv_set(KV_MK, &b64().encode(v.encrypt(&MK).unwrap())).unwrap();
+        (db, v)
+    }
+
+    fn snip(db: &Db, name: &str, cmd: &str) -> String {
+        db.save_snippet(SnippetInput { id: None, name: name.into(), command: cmd.into(), tags: None })
+            .unwrap()
+            .id
+    }
+
+    fn names(db: &Db) -> Vec<String> {
+        let mut v: Vec<String> = db.list_snippets().unwrap().into_iter().map(|s| s.command).collect();
+        v.sort();
+        v
+    }
+
+    fn opts() -> SyncOpts {
+        SyncOpts::personal()
+    }
+
+    #[tokio::test]
+    async fn 团队空间的变更不进个人同步() {
+        let store = MemStore::new();
+        let (a, va) = device("space-a", 1);
+        let (b, vb) = device("space-b", 2);
+        snip(&a, "查磁盘", "df -h");
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        let before = store.keys();
+        a.oplog_append_in("team:t1", "snippet", "ts1", "put",
+            Some(r#"{"id":"ts1","name":"团队","command":"uptime","tags":[],"useCount":0,"updatedAt":"x"}"#.into()))
+            .unwrap();
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        let after: Vec<String> = store.keys().into_iter().filter(|k| !k.ends_with("manifest.json")).collect();
+        let before: Vec<String> = before.into_iter().filter(|k| !k.ends_with("manifest.json")).collect();
+        assert_eq!(after, before, "团队条目不得作为个人 oplog 推送");
+        sync_space(&b, &vb, &store, "users/u1", &opts()).await.unwrap();
+        assert_eq!(names(&b), vec!["df -h"]);
+    }
+
+    #[tokio::test]
+    async fn memstore_两台设备互相同步() {
+        let store = MemStore::new();
+        let (a, va) = device("two-a", 1);
+        let (b, vb) = device("two-b", 2);
+        let id = snip(&a, "查磁盘", "df -h");
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        sync_space(&b, &vb, &store, "users/u1", &opts()).await.unwrap();
+        assert_eq!(names(&b), vec!["df -h"]);
+
+        // B 改,A 拉到
+        b.save_snippet(SnippetInput { id: Some(id.clone()), name: "查磁盘".into(), command: "df -hT".into(), tags: None })
+            .unwrap();
+        snip(&b, "负载", "uptime");
+        sync_space(&b, &vb, &store, "users/u1", &opts()).await.unwrap();
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        assert_eq!(names(&a), vec!["df -hT", "uptime"]);
+
+        // 删除也同步
+        a.delete_snippet(&id).unwrap();
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        sync_space(&b, &vb, &store, "users/u1", &opts()).await.unwrap();
+        assert_eq!(names(&b), vec!["uptime"]);
+
+        // 桶里的对象都在前缀下,且是密文
+        for k in store.keys() {
+            assert!(k.starts_with("users/u1/"), "{k}");
+            assert!(!String::from_utf8_lossy(&store.raw(&k).unwrap()).contains("uptime"), "{k} 不应是明文");
+        }
+        // manifest 里两台设备
+        let m: Manifest = serde_json::from_str(&a.kv_get("sync_manifest").unwrap().unwrap()).unwrap();
+        assert_eq!(m.devices.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn memstore_前缀隔离() {
+        let store = MemStore::new();
+        let (a, va) = device("iso-a", 1);
+        let (b, vb) = device("iso-b", 2);
+        snip(&a, "x", "whoami");
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        sync_space(&b, &vb, &store, "users/u2", &opts()).await.unwrap();
+        assert!(names(&b).is_empty(), "别的前缀的数据不应被拉到");
+    }
+
+    #[tokio::test]
+    async fn memstore_压实后新设备从快照引导() {
+        let store = MemStore::new();
+        let (a, va) = device("snap-a", 1);
+        snip(&a, "x", "free -m");
+        snip(&a, "y", "ss -lnt");
+        let compact_now = SyncOpts { compact_max_age_secs: -1, ..SyncOpts::personal() };
+        // 第一轮 push,第二轮把已推送的对象并入快照并删除
+        sync_space(&a, &va, &store, "users/u1", &compact_now).await.unwrap();
+        sync_space(&a, &va, &store, "users/u1", &compact_now).await.unwrap();
+        let keys = store.keys();
+        assert!(keys.iter().any(|k| k.starts_with("users/u1/snapshot/")), "{keys:?}");
+        assert!(!keys.iter().any(|k| k.starts_with("users/u1/oplog/")), "oplog 应已压实删除:{keys:?}");
+
+        let (c, vc) = device("snap-c", 3);
+        sync_space(&c, &vc, &store, "users/u1", &opts()).await.unwrap();
+        assert_eq!(names(&c), vec!["free -m", "ss -lnt"]);
+    }
+
+    #[tokio::test]
+    async fn memstore_条件写语义() {
+        let s = MemStore::new();
+        s.put("k", b"1".to_vec(), PutCond::IfNoneMatch).await.unwrap();
+        assert!(matches!(s.put("k", b"2".to_vec(), PutCond::IfNoneMatch).await, Err(StoreError::Precondition)));
+        let (_, etag) = s.get("k").await.unwrap().unwrap();
+        let etag = etag.unwrap();
+        assert!(matches!(s.put("k", b"2".to_vec(), PutCond::IfMatch("\"nope\"".into())).await, Err(StoreError::Precondition)));
+        s.put("k", b"2".to_vec(), PutCond::IfMatch(etag.clone())).await.unwrap();
+        assert!(matches!(s.put("k", b"3".to_vec(), PutCond::IfMatch(etag)).await, Err(StoreError::Precondition)), "旧 etag 应失效");
+        assert_eq!(s.get("k").await.unwrap().unwrap().0, b"2");
+        assert!(s.get("missing").await.unwrap().is_none());
+        s.delete("k").await.unwrap();
+        assert!(s.get("k").await.unwrap().is_none());
+        assert_eq!(s.list("").await.unwrap().len(), 0);
+        s.put("a/x", b"1".to_vec(), PutCond::None).await.unwrap();
+        s.put("b/y", b"1".to_vec(), PutCond::None).await.unwrap();
+        let l = s.list("a/").await.unwrap();
+        assert_eq!(l.iter().map(|o| o.key.as_str()).collect::<Vec<_>>(), vec!["a/x"]);
+    }
+
+    #[tokio::test]
+    async fn 存储不支持条件写时个人空间降级为覆盖() {
+        let store = MemStore::new();
+        store.set_conditional_unsupported(true);
+        let (a, va) = device("nocond-a", 1);
+        snip(&a, "x", "id");
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        assert!(store.raw("users/u1/manifest.json").is_some());
+    }
+
+    #[tokio::test]
+    async fn 禁止降级时不支持条件写直接报错() {
+        let store = MemStore::new();
+        store.set_conditional_unsupported(true);
+        let (a, va) = device("strict-a", 1);
+        let strict = SyncOpts { allow_unconditional_manifest: false, ..SyncOpts::personal() };
+        let err = sync_space(&a, &va, &store, "teams/t1", &strict).await.unwrap_err();
+        assert!(err.to_string().contains("条件写"), "{err}");
+        assert!(store.raw("teams/t1/manifest.json").is_none());
+    }
+
+    #[tokio::test]
+    async fn manifest_并发冲突时重读重算() {
+        let store = MemStore::new();
+        let (a, va) = device("race-a", 1);
+        let (b, vb) = device("race-b", 2);
+        sync_space(&b, &vb, &store, "users/u1", &opts()).await.unwrap();
+        // A 读到 manifest 之后、写回之前,B 又写了一次:A 的 If-Match 失败,重读后两台设备都在
+        store.fail_next_conditional_put();
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        let blob = store.raw("users/u1/manifest.json").unwrap();
+        let m: Manifest = serde_json::from_slice(
+            &unseal(&master_cipher(&a, &va).unwrap(), &blob, "users/u1/manifest.json").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(m.devices.len(), 2);
+    }
+
+    fn my_device(db: &Db) -> SyncDevice {
+        let m: Manifest = serde_json::from_str(&db.kv_get("sync_manifest").unwrap().unwrap()).unwrap();
+        m.devices.into_iter().find(|d| d.id == db.device_id()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn manifest_用用户设置的设备名与类型() {
+        let store = MemStore::new();
+        let (a, va) = device("label-a", 1);
+        set_device_label(&a, Some("  我的 iPad  "), Some("tablet")).unwrap();
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        let d = my_device(&a);
+        assert_eq!((d.name.as_str(), d.kind.as_str()), ("我的 iPad", "tablet"));
+
+        // 清空名字回到主机名;不认识的类型被拒
+        set_device_label(&a, Some(""), None).unwrap();
+        assert!(set_device_label(&a, None, Some("toaster")).is_err());
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        let d = my_device(&a);
+        assert_eq!(d.kind, "tablet", "没传类型时保留原值");
+        assert_eq!(d.name, whoami::fallible::hostname().unwrap_or_else(|_| "此设备".into()));
+    }
+
+    #[tokio::test]
+    async fn 默认设备类型按平台() {
+        let store = MemStore::new();
+        let (a, va) = device("label-default", 1);
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        assert_eq!(my_device(&a).kind, if cfg!(mobile) { "phone" } else { "laptop" });
+        // 库里存了不认识的值(旧版本 / 手改)时也回到默认
+        a.kv_set(KV_DEVICE_KIND, "toaster").unwrap();
+        assert_eq!(device_label(&a).1, if cfg!(mobile) { "phone" } else { "laptop" });
+    }
+
+    #[tokio::test]
+    async fn 改名后状态里本机立即显示新名字() {
+        let store = MemStore::new();
+        let (a, va) = device("label-status", 1);
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        set_device_label(&a, Some("值班手机"), Some("phone")).unwrap();
+        let st = get_status(&a).unwrap();
+        let me = st.devices.iter().find(|d| d.current).unwrap();
+        assert_eq!((me.name.as_str(), me.kind.as_str()), ("值班手机", "phone"), "不必等下次同步");
+    }
+
+    #[test]
+    fn 设备名过长截断() {
+        let (a, _) = device("label-long", 1);
+        set_device_label(&a, Some(&"名".repeat(100)), None).unwrap();
+        assert_eq!(device_label(&a).0.chars().count(), 40);
+    }
+
+    // ---- #97 身份密钥 ----
+
+    fn with_identity() -> SyncOpts {
+        SyncOpts { identity: true, ..SyncOpts::personal() }
+    }
+
+    fn fp_of(db: &Db, v: &Vault) -> String {
+        let id = crate::identity::local(db, v).unwrap().expect("应已有身份");
+        crate::team_crypto::hex(&crate::team_crypto::fingerprint(&id.public()))
+    }
+
+    #[tokio::test]
+    async fn 身份_同账户两台设备同一指纹() {
+        let store = MemStore::new();
+        let (a, va) = device("id-a", 1);
+        let (b, vb) = device("id-b", 2);
+        sync_space(&a, &va, &store, "users/u1", &with_identity()).await.unwrap();
+        sync_space(&b, &vb, &store, "users/u1", &with_identity()).await.unwrap();
+        assert_eq!(fp_of(&a, &va), fp_of(&b, &vb));
+        // 再同步不会换身份
+        let before = fp_of(&a, &va);
+        sync_space(&a, &va, &store, "users/u1", &with_identity()).await.unwrap();
+        assert_eq!(fp_of(&a, &va), before);
+        // 远端是主密钥密文,种子不以明文出现
+        let blob = store.raw("users/u1/identity.bin").unwrap();
+        assert!(unseal(&master_cipher(&a, &va).unwrap(), &blob, "users/u1/identity.bin").is_ok());
+        assert!(unseal(&master_cipher(&a, &va).unwrap(), &blob, "users/u2/identity.bin").is_err(), "AAD 绑定路径");
+        // 本地是设备密钥密文
+        let enc = a.kv_get(crate::identity::KV_IDENTITY).unwrap().unwrap();
+        assert!(va.decrypt(&b64().decode(enc).unwrap()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn 身份_凭恢复短语在新设备恢复出同一指纹() {
+        let store = MemStore::new();
+        let (a, va) = device("id-phrase-a", 1);
+        sync_space(&a, &va, &store, "users/u1", &with_identity()).await.unwrap();
+        let phrase = recovery_phrase(&a, &va).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("kite-store-test/id-phrase-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let n = Db::open(dir).unwrap();
+        let vn = Vault::with_device_key(&[33u8; 32], &n.data_dir);
+        restore_master_from_phrase(&n, &vn, &phrase).unwrap();
+        sync_space(&n, &vn, &store, "users/u1", &with_identity()).await.unwrap();
+        assert_eq!(fp_of(&n, &vn), fp_of(&a, &va));
+    }
+
+    #[tokio::test]
+    async fn 身份_本地已有不同种子时采用远端赢家() {
+        let store = MemStore::new();
+        let (a, va) = device("id-race-a", 1);
+        let (b, vb) = device("id-race-b", 2);
+        // B 离线时先生成了自己的身份(还没上传)
+        crate::identity::generate_local(&b, &vb).unwrap();
+        let b_local = fp_of(&b, &vb);
+        sync_space(&a, &va, &store, "users/u1", &with_identity()).await.unwrap();
+        sync_space(&b, &vb, &store, "users/u1", &with_identity()).await.unwrap();
+        assert_ne!(fp_of(&a, &va), b_local);
+        assert_eq!(fp_of(&b, &vb), fp_of(&a, &va), "远端已有身份时以远端为准");
+    }
+
+    #[tokio::test]
+    async fn 身份_首建冲突时重读并采用对方() {
+        let store = MemStore::new();
+        let (a, va) = device("id-cond-a", 1);
+        let (b, vb) = device("id-cond-b", 2);
+        sync_space(&a, &va, &store, "users/u1", &with_identity()).await.unwrap();
+        // B 读时还看不到 A 的(模拟:B 的 If-None-Match 写入失败)
+        let a_fp = fp_of(&a, &va);
+        let blob = store.raw("users/u1/identity.bin").unwrap();
+        store.delete("users/u1/identity.bin").await.unwrap();
+        crate::identity::ensure_with_hook(&b, &vb, &store, "users/u1", &master_cipher(&b, &vb).unwrap(), || {
+            // B 读完「不存在」之后、写入之前,A 的对象出现
+            futures_put(&store, "users/u1/identity.bin", blob.clone());
+        })
+        .await
+        .unwrap();
+        assert_eq!(fp_of(&b, &vb), a_fp);
+    }
+
+    fn futures_put(store: &MemStore, key: &str, data: Vec<u8>) {
+        store.insert_raw(key, data);
+    }
+
+    #[tokio::test]
+    async fn 身份_远端还没有时上传本机已有的() {
+        let store = MemStore::new();
+        let (a, va) = device("id-local-first", 1);
+        crate::identity::generate_local(&a, &va).unwrap();
+        let before = fp_of(&a, &va);
+        sync_space(&a, &va, &store, "users/u1", &with_identity()).await.unwrap();
+        assert_eq!(fp_of(&a, &va), before, "不应另起一份");
+    }
+
+    #[tokio::test]
+    async fn 身份_开关关闭时不生成() {
+        let store = MemStore::new();
+        let (a, va) = device("id-off", 1);
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        assert!(store.raw("users/u1/identity.bin").is_none());
+        assert!(crate::identity::local(&a, &va).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn 损坏对象被跳过且不阻断() {
+        let store = MemStore::new();
+        let (a, va) = device("bad-a", 1);
+        let (b, vb) = device("bad-b", 2);
+        snip(&a, "x", "date");
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        store.put("users/u1/oplog/evil/0000000001.bin", b"garbage".to_vec(), PutCond::None).await.unwrap();
+        sync_space(&b, &vb, &store, "users/u1", &opts()).await.unwrap();
+        assert_eq!(names(&b), vec!["date"]);
     }
 }

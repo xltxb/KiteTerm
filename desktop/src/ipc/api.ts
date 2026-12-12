@@ -26,6 +26,8 @@ import type {
   Snippet,
   SshKey,
   SyncConfig,
+  IdentityInfo,
+  SyncDevice,
   SyncStatus,
   TotpSetup,
   TransferJob,
@@ -157,6 +159,10 @@ export interface KiteIpc {
   bridgeScreenConsentRespond(id: string, allow: boolean): Promise<boolean>;
   bridgeSetScreenPolicy(policy: "ask" | "always"): Promise<BridgeStatus>;
   bridgeActivity(): Promise<BridgeActivity[]>;
+  /** 随包分发的 kite 的路径与软链状态 (#85) */
+  bridgeCliInfo(): Promise<import("@/types").BridgeCliInfo>;
+  /** macOS / Linux:在 ~/.local/bin/kite 建软链 */
+  bridgeInstallCli(): Promise<import("@/types").BridgeCliInfo>;
   /** 空闲检查应答:error 为 null 表示终端空闲 */
   bridgeIdleReply(reqId: string, error: string | null): Promise<unknown>;
   /** 上报 AI 分步任务占用会话(外部工具这时不能在该会话执行命令) */
@@ -190,6 +196,10 @@ export interface KiteIpc {
 
   // ---- sync(S3 凭据由管理平台下发,本地仅配置分项开关与主密码)----
   getSyncStatus(): Promise<SyncStatus>;
+  /** 本机在设备列表里的名字(空串恢复默认)与类型;不传表示不改 */
+  /** 本机身份密钥的指纹与安全码;还没有身份时为 null */
+  identityInfo(): Promise<IdentityInfo | null>;
+  setSyncDeviceLabel(name?: string, kind?: SyncDevice["kind"]): Promise<void>;
   getSyncConfig(): Promise<SyncConfig>;
   saveSyncConfig(cfg: SyncConfig & { secretKey?: string; masterPassword?: string }): Promise<void>;
   syncNow(): Promise<void>;

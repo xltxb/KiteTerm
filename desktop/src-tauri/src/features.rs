@@ -58,6 +58,9 @@ pub struct Features {
     /// 本机接口(kite 命令行 / MCP)。与 `ai` 取与;旧平台不下发此项时按开处理
     #[serde(default = "default_true")]
     pub cli_bridge: bool,
+    /// 团队空间(产品开关,默认关;旧平台不下发时也按关处理)。目前只控制身份密钥的生成与同步
+    #[serde(default)]
+    pub team_vault: bool,
     /// 安全策略:由服务端拦截,客户端只用来提示
     #[serde(default)]
     pub email_verify: bool,
@@ -93,6 +96,7 @@ impl Features {
             ai_summary: true,
             ai_agent: true,
             cli_bridge: true,
+            team_vault: false,
             email_verify: false,
             totp_required: false,
             multi_device: true,
@@ -142,6 +146,16 @@ pub async fn refresh(db: &Db) -> Result<Features> {
 mod tests {
     use super::*;
     use crate::test_support::temp_dir;
+
+    #[test]
+    fn team_vault_未下发时按关处理() {
+        assert!(!Features::unknown().team_vault);
+        let f: Features = serde_json::from_str(r#"{"registration":"open","login":true,"sync":true,"ai":true}"#).unwrap();
+        assert!(!f.team_vault, "旧平台不下发 teamVault:不能默认打开");
+        let f: Features =
+            serde_json::from_str(r#"{"registration":"open","login":true,"sync":true,"ai":true,"teamVault":true}"#).unwrap();
+        assert!(f.team_vault);
+    }
 
     #[test]
     fn 兜底与旧平台缓存里_cli_bridge_都按开处理() {

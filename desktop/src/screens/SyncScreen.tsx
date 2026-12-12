@@ -3,6 +3,7 @@ import { ScreenHeader } from "@/components/ui";
 import { AccountCard } from "@/screens/sync/AccountCard";
 import { DeviceCard } from "@/screens/sync/DeviceCard";
 import { EncryptionCard } from "@/screens/sync/EncryptionCard";
+import { IdentityCard } from "@/screens/sync/IdentityCard";
 import { PhraseModal } from "@/screens/sync/PhraseModal";
 import { RestoreModal } from "@/screens/sync/RestoreModal";
 import { ScopeCard } from "@/screens/sync/ScopeCard";
@@ -28,6 +29,7 @@ export function SyncScreen() {
           onRestore={() => setShowRestore(true)}
           onShowPhrase={() => setShowPhrase(true)}
         />
+        <IdentityCard />
       </div>
       {showPhrase && <PhraseModal onClose={() => setShowPhrase(false)} />}
       {showRestore && (

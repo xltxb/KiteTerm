@@ -21,6 +21,9 @@ pub mod ssh;
 #[cfg(test)]
 mod test_support;
 pub mod sync;
+pub mod sync_store;
+pub mod team_crypto;
+pub mod identity;
 pub mod vault;
 
 use std::sync::Arc;
@@ -112,6 +115,8 @@ pub fn run() {
             bridge::commands::bridge_screen_consent_respond,
             bridge::commands::bridge_set_screen_policy,
             bridge::commands::bridge_activity,
+            bridge::commands::bridge_cli_info,
+            bridge::commands::bridge_install_cli,
             commands::list_groups,
             commands::create_group,
             commands::rename_group,
@@ -162,6 +167,8 @@ pub fn run() {
             commands::set_recording_sync,
             commands::monitor_samples,
             commands::sync_status,
+            commands::sync_set_device_label,
+            commands::identity_info,
             commands::sync_get_config,
             commands::sync_save_config,
             commands::sync_now,

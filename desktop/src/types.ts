@@ -255,6 +255,8 @@ export interface Features {
   aiAgent: boolean;
   /** 本机接口(kite 命令行 / MCP),与 ai 取与 */
   cliBridge: boolean;
+  /** 团队空间(默认关;旧平台不下发时按关处理) */
+  teamVault: boolean;
   emailVerify: boolean;
   totpRequired: boolean;
   multiDevice: boolean;
@@ -289,10 +291,16 @@ export interface SyncStatus {
   devices: SyncDevice[];
 }
 
+export interface IdentityInfo {
+  fingerprint: string;
+  /** 12 组 5 位数字 */
+  safetyCode: string;
+}
+
 export interface SyncDevice {
   id: string;
   name: string;
-  kind: "laptop" | "desktop" | "phone";
+  kind: "laptop" | "desktop" | "phone" | "tablet";
   lastSeenAt: string;
   current: boolean;
 }
@@ -334,6 +342,19 @@ export interface BridgeStatus {
   error: string | null;
   /** 读屏许可:每个会话首次确认(默认)/ 始终允许 (#81) */
   screenPolicy: "ask" | "always";
+}
+
+/** 随包分发的 kite 命令行 (#85) */
+export interface BridgeCliInfo {
+  /** kite 的绝对路径,写进 MCP 配置 */
+  path: string;
+  /** 该路径上是否真有 kite(开发版没构建时为 false) */
+  exists: boolean;
+  os: "macos" | "windows" | "linux" | string;
+  /** 「安装命令行工具」建的软链位置;Windows 为 null */
+  linkPath: string | null;
+  linked: boolean;
+  linkDirOnPath: boolean;
 }
 
 /** 外部工具活动日志 (#81):不存屏幕或命令输出 */
