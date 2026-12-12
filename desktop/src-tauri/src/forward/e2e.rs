@@ -62,6 +62,7 @@ async fn connect_full(
         key_id: None,
         last_connected_at: None,
         latency_ms: None,
+        space: crate::models::personal_space(),
     };
     db.upsert_host_raw(&host).unwrap();
 
@@ -486,6 +487,7 @@ fn password_host(name: &str, ssh_port: u16) -> (Arc<Db>, Arc<Vault>, String) {
         key_id: None,
         last_connected_at: None,
         latency_ms: None,
+        space: crate::models::personal_space(),
     };
     db.upsert_host_raw(&host).unwrap();
     (db, vault, host.id)

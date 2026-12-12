@@ -1,4 +1,4 @@
-import { Moon, PanelLeftClose, PanelLeftOpen, Sun } from "lucide-react";
+import { Moon, PanelLeftClose, PanelLeftOpen, Sun, Users } from "lucide-react";
 import type { ReactNode } from "react";
 import { KiteMark } from "@/components/KiteMark";
 import {
@@ -29,6 +29,7 @@ const NAV: { screen: Screen; label: string; icon: ReactNode }[] = [
   { screen: "keys", label: "密钥", icon: <KtKeys size={18} /> },
   { screen: "snippets", label: "片段", icon: <KtSnippets size={18} /> },
   { screen: "sync", label: "同步", icon: <KtSync size={18} /> },
+  { screen: "teams", label: "团队", icon: <Users size={18} strokeWidth={1.6} /> },
   { screen: "settings", label: "设置", icon: <KtSettings size={18} /> },
 ];
 
@@ -87,7 +88,7 @@ export function Sidebar() {
         )}
       </div>
 
-      {NAV.filter((n) => n.screen !== "sync" || features.sync).map((n) => (
+      {NAV.filter((n) => (n.screen !== "sync" || features.sync) && (n.screen !== "teams" || (features.sync && features.teamVault))).map((n) => (
         <NavItem
           key={n.screen}
           active={screen === n.screen}

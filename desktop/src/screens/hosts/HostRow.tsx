@@ -1,4 +1,5 @@
 import { Cpu, Database, Globe, KeyRound, Pencil, Server, Trash2 } from "lucide-react";
+import { MoveSpaceButton, SpaceBadge, useReadonly } from "@/components/SpaceControls";
 import { Button } from "@/components/ui";
 import type { Host } from "@/types";
 
@@ -35,11 +36,12 @@ export function HostRow({
   onEdit: () => void;
   onDelete: () => void;
 }) {
+  const ro = useReadonly(host.space);
   return (
     <div className="list-row hoverable">
       <div className="icon-chip md">{hostIcon(host)}</div>
       <div className="fnone lh-snug" style={{ width: 200 }}>
-        <div className="fs-md w-semi t-strong">{host.name}</div>
+        <div className="row gap-6 fs-md w-semi t-strong">{host.name}<SpaceBadge space={host.space} /></div>
         <div className="mono fs-xs t-faint">
           {host.user}@{host.addr} · :{host.port}
         </div>
@@ -56,10 +58,21 @@ export function HostRow({
       </span>
       <span className="fs-xs t-faint" style={{ width: 96 }}>{host.lastConnectedAt ?? "从未连接"}</span>
       <Button variant="secondary" loading={connecting} onClick={onConnect}>连接</Button>
-      <div className="icon-btn sm plain" onClick={onEdit} title="编辑">
+      <MoveSpaceButton entity="host" id={host.id} space={host.space} withKey={!!host.keyId} />
+      <div
+        className="icon-btn sm plain"
+        onClick={ro ? undefined : onEdit}
+        title={ro ?? "编辑"}
+        style={ro ? { opacity: 0.35, cursor: "not-allowed" } : undefined}
+      >
         <Pencil size={15} />
       </div>
-      <div className="icon-btn sm plain" onClick={onDelete}>
+      <div
+        className="icon-btn sm plain"
+        onClick={ro ? undefined : onDelete}
+        title={ro ?? "删除"}
+        style={ro ? { opacity: 0.35, cursor: "not-allowed" } : undefined}
+      >
         <Trash2 size={15} />
       </div>
     </div>

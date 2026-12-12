@@ -135,7 +135,7 @@ export function Progress({
 
 const SCREEN_ORDER: readonly Screen[] = [
   "terminal", "hosts", "transfer", "forwards", "monitor",
-  "certs", "keys", "snippets", "sync", "settings",
+  "certs", "keys", "snippets", "sync", "teams", "settings",
 ] as const;
 
 export function ScreenHeader({

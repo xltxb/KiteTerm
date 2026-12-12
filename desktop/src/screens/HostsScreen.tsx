@@ -10,6 +10,9 @@ import { useDataStore } from "@/stores/data";
 import { useSessionStore } from "@/stores/session";
 import { useUiStore } from "@/stores/ui";
 import type { Host } from "@/types";
+import { SpaceBadge, SpaceFilter } from "@/components/SpaceControls";
+import { useTeamsStore } from "@/stores/teams";
+import { filterBySpace, groupBySpace, PERSONAL } from "@/lib/spaces";
 import { confirmAction, showError } from "@/lib/dialog";
 
 export function HostsScreen() {
@@ -24,11 +27,27 @@ export function HostsScreen() {
   const [editHost, setEditHost] = useState<Host | null>(null);
   const [connecting, setConnecting] = useState<string | null>(null);
 
+  const { teams, groups: teamGroups, filter: spaceFilter } = useTeamsStore();
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return hosts;
-    return hosts.filter((h) => (h.name + " " + h.addr + " " + h.user + " " + h.tags.join(" ")).toLowerCase().includes(q));
-  }, [hosts, query]);
+    const bySpace = filterBySpace(hosts, spaceFilter);
+    if (!q) return bySpace;
+    return bySpace.filter((h) => (h.name + " " + h.addr + " " + h.user + " " + h.tags.join(" ")).toLowerCase().includes(q));
+  }, [hosts, query, spaceFilter]);
+  // 按空间分节,节内按分组;找不到分组的主机归入「未分组」,不能凭空消失
+  const sections = useMemo(
+    () =>
+      groupBySpace(filtered, teams).map((sec) => {
+        const gs = sec.space === PERSONAL ? groups : teamGroups.filter((g) => g.space === sec.space);
+        const known = new Set(gs.map((g) => g.id));
+        const buckets = gs.map((g) => ({ id: g.id, name: g.name, hosts: sec.items.filter((h) => h.groupId === g.id) }));
+        const orphans = sec.items.filter((h) => !known.has(h.groupId));
+        if (orphans.length) buckets.push({ id: `${sec.space}:none`, name: "未分组", hosts: orphans });
+        return { ...sec, buckets: buckets.filter((b) => b.hosts.length > 0) };
+      }),
+    [filtered, teams, groups, teamGroups],
+  );
+  const showSections = sections.length > 1 || sections.some((s) => s.space !== PERSONAL);
 
   const keyName = (id: string | null) => keys.find((k) => k.id === id)?.name ?? "密码认证";
 
@@ -68,6 +87,7 @@ export function HostsScreen() {
     <div className="screen vscroll">
       <div className="screen-inner wide">
         <ScreenHeader eyebrow="HOSTS" title="主机" count={String(hosts.length)} screen="hosts">
+          <SpaceFilter />
           <TextInput className="search" placeholder="搜索主机、标签…" value={query} onChange={(e) => setQuery(e.target.value)} />
           <Button variant="outline" onClick={() => setShowGroups(true)}>
             <Folders size={14} />管理分组
@@ -78,9 +98,16 @@ export function HostsScreen() {
           <Button variant="primary" onClick={() => setShowNew(true)}>新建主机</Button>
         </ScreenHeader>
 
-        {groups.map((g) => {
-          const ghosts = filtered.filter((h) => h.groupId === g.id);
-          if (ghosts.length === 0) return null;
+        {sections.map((sec) => (
+          <div key={sec.space}>
+            {showSections && (
+              <div className="row gap-8 fs-md w-bold t-strong mb-10">
+                {sec.label}
+                <SpaceBadge space={sec.space} />
+              </div>
+            )}
+        {sec.buckets.map((g) => {
+          const ghosts = g.hosts;
           return (
             <div key={g.id} className="mb-20">
               <div className="fs-sm w-bold t-muted tracking-wide mb-8">{g.name}</div>
@@ -100,6 +127,8 @@ export function HostsScreen() {
             </div>
           );
         })}
+          </div>
+        ))}
 
         {filtered.length === 0 && (
           <div className="card empty-state boxed fs-md t-faint">

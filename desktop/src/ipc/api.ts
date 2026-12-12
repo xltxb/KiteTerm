@@ -33,6 +33,8 @@ import type {
   TransferJob,
 } from "@/types";
 
+export type TeamRole = "admin" | "member" | "readonly";
+
 export type Unsubscribe = () => void;
 
 /** 前端 ↔ Rust 核心的 IPC 契约(《开发文档》2.5)。唯一实现为 Tauri(桌面端)。 */
@@ -200,6 +202,22 @@ export interface KiteIpc {
   /** 本机身份密钥的指纹与安全码;还没有身份时为 null */
   identityInfo(): Promise<IdentityInfo | null>;
   setSyncDeviceLabel(name?: string, kind?: SyncDevice["kind"]): Promise<void>;
+
+  // ---- 团队空间(#73;平台 teamVault 开关打开时才可用)----
+  teamList(): Promise<import("@/lib/spaces").TeamRow[]>;
+  /** 各团队空间的分组 */
+  teamGroups(): Promise<(HostGroup & { space: string })[]>;
+  /** 上次团队同步的错误 [tid, 错误];tid 为空表示整体失败 */
+  teamSyncErrors(): Promise<[string, string][]>;
+  teamCreate(name: string): Promise<import("@/lib/spaces").TeamRow>;
+  /** 生成邀请链接(含邀请密钥,只经聊天工具发送) */
+  teamInvite(tid: string, role: TeamRole): Promise<string>;
+  teamJoin(link: string): Promise<import("@/lib/spaces").TeamRow>;
+  teamRoster(tid: string): Promise<import("@/types").TeamMember[]>;
+  teamConfirmMember(tid: string, uid: string, role: TeamRole): Promise<void>;
+  teamRemoveMember(tid: string, uid: string): Promise<void>;
+  /** 移动主机 / 密钥 / 片段的归属,返回新 id */
+  teamMoveEntity(entity: "host" | "key" | "snippet", id: string, target: string): Promise<string>;
   getSyncConfig(): Promise<SyncConfig>;
   saveSyncConfig(cfg: SyncConfig & { secretKey?: string; masterPassword?: string }): Promise<void>;
   syncNow(): Promise<void>;

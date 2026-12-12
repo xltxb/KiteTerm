@@ -14,12 +14,14 @@ import { MonitorScreen } from "@/screens/MonitorScreen";
 import { KeysScreen } from "@/screens/KeysScreen";
 import { SnippetsScreen } from "@/screens/SnippetsScreen";
 import { SyncScreen } from "@/screens/SyncScreen";
+import { TeamsScreen } from "@/screens/TeamsScreen";
 import { SettingsScreen } from "@/screens/SettingsScreen";
 import { useDataStore } from "@/stores/data";
 import { useFeaturesStore } from "@/stores/features";
 import { useSessionStore } from "@/stores/session";
 import { useSyncStore } from "@/stores/sync";
 import { useUiStore } from "@/stores/ui";
+import { useTeamsStore } from "@/stores/teams";
 import { confirmAction } from "@/lib/dialog";
 
 export function App() {
@@ -29,6 +31,14 @@ export function App() {
   const loadFeatures = useFeaturesStore((s) => s.load);
 
   const restored = useRef(false);
+  const teamVault = useFeaturesStore((s) => s.features.teamVault);
+  const lastSync = useSyncStore((s) => s.status.lastSyncAt);
+
+  // 团队列表随同步刷新(同步时后端会新增 / 清理团队),列表的空间筛选与徽标用得到
+  useEffect(() => {
+    if (!teamVault) return;
+    void useTeamsStore.getState().load();
+  }, [teamVault, lastSync]);
 
   useEffect(() => {
     void loadSettings();
@@ -124,6 +134,7 @@ export function App() {
         {screen === "keys" && <KeysScreen />}
         {screen === "snippets" && <SnippetsScreen />}
         {screen === "sync" && <SyncScreen />}
+        {screen === "teams" && <TeamsScreen />}
         {screen === "settings" && <SettingsScreen />}
       </main>
       <CommandPalette />

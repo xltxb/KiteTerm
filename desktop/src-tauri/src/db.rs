@@ -80,6 +80,30 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &st
     Ok(())
 }
 
+/// 本地缓存的团队(平台团队列表 + 已验证 manifest)
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamRow {
+    pub tid: String,
+    pub name: String,
+    /// admin | member | readonly
+    pub role: String,
+    pub ver: u32,
+    /// pending_key | active | removed
+    pub status: String,
+    pub export_policy: String,
+}
+
+/// 能进团队、带 space 列的实体对应的表
+fn space_table(entity: &str) -> Option<&'static str> {
+    match entity {
+        "host" => Some("hosts"),
+        "key" => Some("keys"),
+        "snippet" => Some("snippets"),
+        _ => None,
+    }
+}
+
 /// 个人空间的 space 取值。团队空间为 `team:<团队 id>`。
 pub const PERSONAL: &str = "personal";
 
@@ -214,6 +238,18 @@ impl Db {
                 lamport INTEGER NOT NULL, device_id TEXT NOT NULL, op TEXT NOT NULL,
                 PRIMARY KEY (space, entity, entity_id)
             );
+            -- 团队空间:平台团队列表 + manifest 的本地缓存
+            CREATE TABLE IF NOT EXISTS teams (
+                tid TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL,
+                ver INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL,
+                export_policy TEXT NOT NULL DEFAULT 'allow'
+            );
+            -- 团队成员身份指纹固定(TOFU)
+            CREATE TABLE IF NOT EXISTS team_pins (
+                tid TEXT NOT NULL, uid TEXT NOT NULL, fp TEXT NOT NULL,
+                verified INTEGER NOT NULL DEFAULT 0, first_seen TEXT NOT NULL,
+                PRIMARY KEY (tid, uid)
+            );
             -- 本机桥(kite 命令行 / MCP)已配对客户端:只存令牌哈希,不进云同步
             CREATE TABLE IF NOT EXISTS bridge_clients (
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
@@ -306,6 +342,11 @@ impl Db {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    pub fn kv_delete(&self, key: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute("DELETE FROM kv WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
     pub fn kv_set(&self, key: &str, value: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -323,6 +364,16 @@ impl Db {
             .query_map([], |r| {
                 Ok(HostGroup { id: r.get(0)?, name: r.get(1)?, sort: r.get(2)? })
             })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// 各团队空间的分组 (space, 分组);主机页按空间分节时用
+    pub fn list_team_groups(&self) -> Result<Vec<(String, HostGroup)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT space, id, name, sort FROM groups WHERE space != 'personal' ORDER BY sort")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, HostGroup { id: r.get(1)?, name: r.get(2)?, sort: r.get(3)? })))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -432,7 +483,7 @@ impl Db {
     pub fn list_hosts(&self) -> Result<Vec<Host>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, addr, port, user, group_id, tags, key_id, last_connected_at
+            "SELECT id, name, addr, port, user, group_id, tags, key_id, last_connected_at, space
              FROM hosts ORDER BY sort, name",
         )?;
         let rows = stmt
@@ -449,6 +500,7 @@ impl Db {
                     key_id: r.get(7)?,
                     last_connected_at: r.get(8)?,
                     latency_ms: None,
+                    space: r.get(9)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -465,6 +517,9 @@ impl Db {
     pub fn save_host(&self, input: HostInput) -> Result<Host> {
         let id = input.id.clone().unwrap_or_else(uid);
         let exists = input.id.is_some();
+        if exists {
+            self.ensure_writable(&self.space_of("host", &id)?)?;
+        }
         let conn = self.conn.lock().unwrap();
         if exists {
             conn.execute(
@@ -485,7 +540,7 @@ impl Db {
             )?;
         } else {
             let default_group: String = conn.query_row(
-                "SELECT id FROM groups ORDER BY sort LIMIT 1",
+                "SELECT id FROM groups WHERE space = 'personal' ORDER BY sort LIMIT 1",
                 [],
                 |r| r.get(0),
             )?;
@@ -513,6 +568,7 @@ impl Db {
     }
 
     pub fn delete_host(&self, id: &str) -> Result<()> {
+        self.ensure_writable(&self.space_of("host", id)?)?;
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM hosts WHERE id = ?1", [id])?;
         drop(conn);
@@ -534,7 +590,7 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT k.id, k.name, k.algo, k.fingerprint, k.public_key, k.sync_enabled, k.created_at,
-                    (SELECT COUNT(*) FROM hosts h WHERE h.key_id = k.id)
+                    (SELECT COUNT(*) FROM hosts h WHERE h.key_id = k.id), k.space
              FROM keys k ORDER BY k.created_at DESC",
         )?;
         let rows = stmt
@@ -548,6 +604,7 @@ impl Db {
                     sync_enabled: r.get::<_, i64>(5)? != 0,
                     created_at: r.get(6)?,
                     used_by_hosts: r.get(7)?,
+                    space: r.get(8)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -594,6 +651,7 @@ impl Db {
     }
 
     pub fn set_key_sync(&self, id: &str, enabled: bool) -> Result<()> {
+        self.ensure_writable(&self.space_of("key", id)?)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE keys SET sync_enabled = ?2, updated_at = ?3 WHERE id = ?1",
@@ -611,6 +669,7 @@ impl Db {
     }
 
     pub fn delete_key(&self, id: &str) -> Result<()> {
+        self.ensure_writable(&self.space_of("key", id)?)?;
         let was_synced = self.list_keys()?.iter().any(|k| k.id == id && k.sync_enabled);
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM keys WHERE id = ?1", [id])?;
@@ -626,7 +685,7 @@ impl Db {
     pub fn list_snippets(&self) -> Result<Vec<Snippet>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, command, tags, use_count, updated_at FROM snippets ORDER BY use_count DESC",
+            "SELECT id, name, command, tags, use_count, updated_at, space FROM snippets ORDER BY use_count DESC",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -638,6 +697,7 @@ impl Db {
                     tags: serde_json::from_str(&tags).unwrap_or_default(),
                     use_count: r.get(4)?,
                     updated_at: r.get(5)?,
+                    space: r.get(6)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -646,6 +706,9 @@ impl Db {
 
     pub fn save_snippet(&self, input: SnippetInput) -> Result<Snippet> {
         let id = input.id.clone().unwrap_or_else(uid);
+        if input.id.is_some() {
+            self.ensure_writable(&self.space_of("snippet", &id)?)?;
+        }
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO snippets (id, name, command, tags, use_count, updated_at)
@@ -673,13 +736,15 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         conn.execute("UPDATE snippets SET use_count = use_count + 1 WHERE id = ?1", [id])?;
         drop(conn);
-        if let Some(s) = self.list_snippets()?.into_iter().find(|s| s.id == id) {
+        // 使用计数只对个人空间同步:团队里各人的使用频率不该互相覆盖
+        if let Some(s) = self.list_snippets()?.into_iter().find(|s| s.id == id && s.space == PERSONAL) {
             self.oplog_append("snippet", id, "put", Some(serde_json::to_string(&s)?))?;
         }
         Ok(())
     }
 
     pub fn delete_snippet(&self, id: &str) -> Result<()> {
+        self.ensure_writable(&self.space_of("snippet", id)?)?;
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM snippets WHERE id = ?1", [id])?;
         drop(conn);
@@ -904,7 +969,8 @@ impl Db {
         op: &str,
         payload: Option<String>,
     ) -> Result<i64> {
-        self.oplog_append_in(PERSONAL, entity, entity_id, op, payload)
+        let space = self.space_of(entity, entity_id)?;
+        self.oplog_append_in(&space, entity, entity_id, op, payload)
     }
 
     /// 同 [`Self::oplog_append`],但记在指定空间(lamport 时钟全机共用)
@@ -1081,13 +1147,17 @@ impl Db {
 
     /// 全量实体版本(压实快照用):entity, entity_id, lamport, device_id, op
     pub fn list_sync_versions(&self) -> Result<Vec<(String, String, i64, String, String)>> {
+        self.list_sync_versions_in(PERSONAL)
+    }
+
+    pub fn list_sync_versions_in(&self, space: &str) -> Result<Vec<(String, String, i64, String, String)>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT entity, entity_id, lamport, device_id, op FROM sync_versions
-             WHERE space = 'personal' ORDER BY entity, entity_id",
+             WHERE space = ?1 ORDER BY entity, entity_id",
         )?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map([space], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1129,12 +1199,12 @@ impl Db {
 
     /// host 实体的 oplog payload:实体 + 分组名(跨设备按名映射分组)
     pub fn host_payload(&self, h: &Host) -> Result<String> {
-        let group_name = self
-            .list_groups()?
-            .into_iter()
-            .find(|g| g.id == h.group_id)
-            .map(|g| g.name)
-            .unwrap_or_default();
+        let group_name: String = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row("SELECT name FROM groups WHERE id = ?1", [&h.group_id], |r| r.get(0))
+                .optional()?
+                .unwrap_or_default()
+        };
         Ok(serde_json::to_string(&serde_json::json!({ "host": h, "groupName": group_name }))?)
     }
 
@@ -1182,6 +1252,26 @@ impl Db {
 
     /// 按名取或建分组(应用远端 host 时用)
     pub fn group_by_name_or_create(&self, name: &str) -> Result<String> {
+        self.group_by_name_or_create_in(PERSONAL, name)
+    }
+
+    /// 指定空间里按名取或建分组。团队与个人的同名分组是两个分组。
+    pub fn group_by_name_or_create_in(&self, space: &str, name: &str) -> Result<String> {
+        if space != PERSONAL {
+            let name = if name.is_empty() { "默认" } else { name };
+            if let Some(g) = self.list_groups_in(space)?.into_iter().find(|g| g.name == name) {
+                return Ok(g.id);
+            }
+            let id = uid();
+            let conn = self.conn.lock().unwrap();
+            let max_sort: i64 =
+                conn.query_row("SELECT COALESCE(MAX(sort),0) FROM groups", [], |r| r.get(0))?;
+            conn.execute(
+                "INSERT INTO groups (id, name, sort, space) VALUES (?1, ?2, ?3, ?4)",
+                params![id, name, max_sort + 1, space],
+            )?;
+            return Ok(id);
+        }
         if name.is_empty() {
             let conn = self.conn.lock().unwrap();
             return Ok(conn.query_row(
@@ -1201,6 +1291,278 @@ impl Db {
             params![id, name, max_sort + 1],
         )?;
         Ok(id)
+    }
+
+    // ---- 团队空间(#100)----
+
+    pub fn upsert_team(&self, t: &TeamRow) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO teams (tid, name, role, ver, status, export_policy) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(tid) DO UPDATE SET name=?2, role=?3, ver=?4, status=?5, export_policy=?6",
+            params![t.tid, t.name, t.role, t.ver, t.status, t.export_policy],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_teams(&self) -> Result<Vec<TeamRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT tid, name, role, ver, status, export_policy FROM teams ORDER BY name")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(TeamRow {
+                    tid: r.get(0)?,
+                    name: r.get(1)?,
+                    role: r.get(2)?,
+                    ver: r.get(3)?,
+                    status: r.get(4)?,
+                    export_policy: r.get(5)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_team(&self, tid: &str) -> Result<Option<TeamRow>> {
+        Ok(self.list_teams()?.into_iter().find(|t| t.tid == tid))
+    }
+
+    pub fn pin_get(&self, tid: &str, uid: &str) -> Result<Option<(String, bool)>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT fp, verified FROM team_pins WHERE tid = ?1 AND uid = ?2",
+                params![tid, uid],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
+            )
+            .optional()?)
+    }
+
+    pub fn pins_clear(&self, tid: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute("DELETE FROM team_pins WHERE tid = ?1", [tid])?;
+        Ok(())
+    }
+
+    pub fn pin_set(&self, tid: &str, uid: &str, fp: &str, verified: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO team_pins (tid, uid, fp, verified, first_seen) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(tid, uid) DO UPDATE SET fp = ?3, verified = ?4",
+            params![tid, uid, fp, verified as i64, now()],
+        )?;
+        Ok(())
+    }
+
+    /// 实体当前所属空间:看实体表;已删除的看版本行(墓碑也要进原来的流);都没有就是个人。
+    /// 分组以名字为 id、跨空间重名,不在此判定(团队分组随主机隐式建立,不单独同步)。
+    pub fn space_of(&self, entity: &str, entity_id: &str) -> Result<String> {
+        let Some(table) = space_table(entity) else { return Ok(PERSONAL.into()) };
+        let conn = self.conn.lock().unwrap();
+        if let Some(s) = conn
+            .query_row(&format!("SELECT space FROM {table} WHERE id = ?1"), [entity_id], |r| r.get(0))
+            .optional()?
+        {
+            return Ok(s);
+        }
+        Ok(conn
+            .query_row(
+                "SELECT space FROM sync_versions WHERE entity = ?1 AND entity_id = ?2 AND space != 'personal' LIMIT 1",
+                params![entity, entity_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| PERSONAL.into()))
+    }
+
+    /// 本机能否改动该空间的数据:个人恒可;团队要是成员且不是只读
+    pub fn ensure_writable(&self, space: &str) -> Result<()> {
+        if space == PERSONAL {
+            return Ok(());
+        }
+        let Some(tid) = space.strip_prefix("team:").filter(|t| !t.is_empty()) else {
+            return Err(crate::error::AppError(format!("未知空间: {space}")));
+        };
+        match self.get_team(tid)? {
+            Some(t) if t.role == "readonly" => {
+                Err(crate::error::AppError("只读成员不能修改团队数据".into()))
+            }
+            Some(t) if t.status != "active" => Err(crate::error::AppError("团队尚未激活,等待管理员确认".into())),
+            Some(_) => Ok(()),
+            None => Err(crate::error::AppError("不是该团队成员".into())),
+        }
+    }
+
+    /// 被移出团队后的本地清理:删除该空间全部实体、分组、oplog、游标与版本,
+    /// 清理个人数据对它们的引用(经团队主机的转发删除,证书解绑,主机不再引用团队密钥)。
+    /// 只是配合性清理 —— 改过的客户端可以不执行(设计文档「威胁模型」第 1 条)。
+    pub fn purge_space(&self, space: &str) -> Result<()> {
+        if !space.starts_with("team:") || space.len() <= "team:".len() {
+            return Err(crate::error::AppError(format!("只能清空团队空间: {space}")));
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM forwards WHERE via_host_id IN (SELECT id FROM hosts WHERE space = ?1)", [space])?;
+        tx.execute("UPDATE certs SET host_id = '' WHERE host_id IN (SELECT id FROM hosts WHERE space = ?1)", [space])?;
+        tx.execute("DELETE FROM known_hosts WHERE host_id IN (SELECT id FROM hosts WHERE space = ?1)", [space])?;
+        tx.execute("UPDATE hosts SET key_id = NULL WHERE key_id IN (SELECT id FROM keys WHERE space = ?1)", [space])?;
+        for table in ["hosts", "keys", "snippets", "groups", "oplog", "sync_cursors", "sync_versions"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE space = ?1"), [space])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 远端条目落地后标记所属空间(`*_raw` 新插入的行默认是个人)
+    pub fn assign_space(&self, entity: &str, entity_id: &str, space: &str) -> Result<()> {
+        let Some(table) = space_table(entity) else { return Ok(()) };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(&format!("UPDATE {table} SET space = ?2 WHERE id = ?1"), params![entity_id, space])?;
+        Ok(())
+    }
+
+    /// 空间隔离:该 id 在本地属于另一个空间(实体表或版本行)。
+    /// 否则恶意成员猜中某人个人主机的 id,就能经团队流覆盖或墓碑掉它。
+    pub fn space_conflict(&self, space: &str, entity: &str, entity_id: &str) -> Result<bool> {
+        let Some(table) = space_table(entity) else { return Ok(false) };
+        let conn = self.conn.lock().unwrap();
+        let row: Option<String> = conn
+            .query_row(&format!("SELECT space FROM {table} WHERE id = ?1"), [entity_id], |r| r.get(0))
+            .optional()?;
+        if let Some(s) = row {
+            return Ok(s != space);
+        }
+        let other: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sync_versions WHERE entity = ?1 AND entity_id = ?2 AND space != ?3",
+            params![entity, entity_id, space],
+            |r| r.get(0),
+        )?;
+        Ok(other > 0)
+    }
+
+    pub fn list_groups_in(&self, space: &str) -> Result<Vec<HostGroup>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, name, sort FROM groups WHERE space = ?1 ORDER BY sort")?;
+        let rows = stmt
+            .query_map([space], |r| Ok(HostGroup { id: r.get(0)?, name: r.get(1)?, sort: r.get(2)? }))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// 移动归属:目标空间以**新 id** 写 put、源空间写墓碑,并改写指向旧 id 的引用。
+    /// 不复用原 id:两个流各有一条版本线,其他设备收到的先后不同就会「删了又复活」。
+    pub fn move_entity(&self, entity: &str, id: &str, target: &str) -> Result<String> {
+        let table = space_table(entity)
+            .ok_or_else(|| crate::error::AppError(format!("{entity} 不能移动归属")))?;
+        let source = self.space_of(entity, id)?;
+        if source == target {
+            return Err(crate::error::AppError("已在目标空间".into()));
+        }
+        self.ensure_writable(&source)?;
+        self.ensure_writable(target)?;
+        let new_id = uid();
+        let mut touched_hosts: Vec<String> = Vec::new();
+        let mut touched_forwards: Vec<String> = Vec::new();
+        {
+            let conn = self.conn.lock().unwrap();
+            let exists: bool = conn
+                .query_row(&format!("SELECT 1 FROM {table} WHERE id = ?1"), [id], |_| Ok(true))
+                .optional()?
+                .unwrap_or(false);
+            if !exists {
+                return Err(crate::error::AppError(format!("{entity} 不存在: {id}")));
+            }
+            let tx = conn.unchecked_transaction()?;
+            match entity {
+                "snippet" => {
+                    tx.execute(
+                        "INSERT INTO snippets (id, name, command, tags, use_count, updated_at, space)
+                         SELECT ?2, name, command, tags, use_count, ?3, ?4 FROM snippets WHERE id = ?1",
+                        params![id, new_id, now(), target],
+                    )?;
+                }
+                "key" => {
+                    tx.execute(
+                        "INSERT INTO keys (id, name, algo, fingerprint, public_key, private_key_enc, sync_enabled, created_at, updated_at, space)
+                         SELECT ?2, name, algo, fingerprint, public_key, private_key_enc, 1, created_at, ?3, ?4 FROM keys WHERE id = ?1",
+                        params![id, new_id, now(), target],
+                    )?;
+                    let mut st = tx.prepare("SELECT id FROM hosts WHERE key_id = ?1")?;
+                    touched_hosts = st.query_map([id], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+                    drop(st);
+                    tx.execute("UPDATE hosts SET key_id = ?2 WHERE key_id = ?1", params![id, new_id])?;
+                }
+                _ => {
+                    // host:分组按名在目标空间重建;密钥只保留同空间的引用
+                    let group_name: String = tx
+                        .query_row(
+                            "SELECT g.name FROM hosts h JOIN groups g ON g.id = h.group_id WHERE h.id = ?1",
+                            [id],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .unwrap_or_default();
+                    drop(tx);
+                    drop(conn);
+                    let group_id = self.group_by_name_or_create_in(target, &group_name)?;
+                    let conn = self.conn.lock().unwrap();
+                    let tx = conn.unchecked_transaction()?;
+                    tx.execute(
+                        "INSERT INTO hosts (id, name, addr, port, user, group_id, tags, key_id, last_connected_at, sort, updated_at, space)
+                         SELECT ?2, name, addr, port, user, ?3,
+                                tags, (SELECT k.id FROM keys k WHERE k.id = hosts.key_id AND k.space = ?4),
+                                last_connected_at, sort, ?5, ?4 FROM hosts WHERE id = ?1",
+                        params![id, new_id, group_id, target, now()],
+                    )?;
+                    let mut st = tx.prepare("SELECT id FROM forwards WHERE via_host_id = ?1")?;
+                    touched_forwards = st.query_map([id], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+                    drop(st);
+                    tx.execute("UPDATE forwards SET via_host_id = ?2 WHERE via_host_id = ?1", params![id, new_id])?;
+                    tx.execute("UPDATE certs SET host_id = ?2 WHERE host_id = ?1", params![id, new_id])?;
+                    tx.execute("DELETE FROM hosts WHERE id = ?1", [id])?;
+                    tx.commit()?;
+                    drop(conn);
+                    return self.finish_move(entity, id, &new_id, &source, target, touched_hosts, touched_forwards);
+                }
+            }
+            tx.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])?;
+            tx.commit()?;
+        }
+        self.finish_move(entity, id, &new_id, &source, target, touched_hosts, touched_forwards)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_move(
+        &self,
+        entity: &str,
+        old: &str,
+        new_id: &str,
+        source: &str,
+        target: &str,
+        hosts: Vec<String>,
+        forwards: Vec<String>,
+    ) -> Result<String> {
+        self.oplog_append_in(source, entity, old, "del", None)?;
+        let payload = match entity {
+            "host" => self.host_payload(&self.get_host(new_id)?)?,
+            "key" => self.key_payload(new_id)?,
+            _ => serde_json::to_string(
+                &self.list_snippets()?.into_iter().find(|s| s.id == new_id).expect("刚移入的片段"),
+            )?,
+        };
+        self.oplog_append_in(target, entity, new_id, "put", Some(payload))?;
+        // 改写过引用的实体在各自空间追加 put,其他设备才会跟着改
+        for h in hosts {
+            if let Ok(host) = self.get_host(&h) {
+                let p = self.host_payload(&host)?;
+                self.oplog_append("host", &h, "put", Some(p))?;
+            }
+        }
+        for f in forwards {
+            if let Some(rule) = self.list_forwards()?.into_iter().find(|x| x.id == f) {
+                self.oplog_append("forward", &f, "put", Some(serde_json::to_string(&rule)?))?;
+            }
+        }
+        Ok(new_id.to_string())
     }
 
     // ---- 远端条目应用(不追加 oplog,不递增 lamport)----
@@ -1243,8 +1605,16 @@ impl Db {
 
     /// 应用远端密钥:同 id 覆盖;同指纹不同 id 视为已存在,跳过
     pub fn upsert_key_raw(&self, meta: &SshKeyMeta, private_key_enc: &[u8]) -> Result<()> {
+        self.upsert_key_raw_in(PERSONAL, meta, private_key_enc)
+    }
+
+    /// 同指纹去重只在同一空间内做:团队里的同一把钥匙与个人那份是两条实体
+    pub fn upsert_key_raw_in(&self, space: &str, meta: &SshKeyMeta, private_key_enc: &[u8]) -> Result<()> {
         let existing = self.list_keys()?;
-        if existing.iter().any(|k| k.fingerprint == meta.fingerprint && k.id != meta.id) {
+        if existing
+            .iter()
+            .any(|k| k.fingerprint == meta.fingerprint && k.id != meta.id && k.space == space)
+        {
             return Ok(());
         }
         let conn = self.conn.lock().unwrap();
@@ -1670,5 +2040,252 @@ mod space_tests {
         let id = db.group_by_name_or_create("团队组").unwrap();
         assert_ne!(id, "tg", "团队的同名分组不是个人分组");
         assert_eq!(db.group_by_name_or_create("团队组").unwrap(), id);
+    }
+}
+
+/// #100:团队空间的本地库层 —— 团队表、指纹固定、实体按所在空间记 oplog、只读拒写、
+/// 移动归属、远端条目按空间落地与空间隔离判定。
+#[cfg(test)]
+mod team_space_tests {
+    use super::*;
+
+    const T: &str = "team:t1";
+
+    fn db(name: &str) -> Db {
+        let d = std::env::temp_dir().join(format!("kite-team-space/{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        Db::open(d).unwrap()
+    }
+
+    fn team(db: &Db, role: &str) {
+        db.upsert_team(&TeamRow {
+            tid: "t1".into(),
+            name: "运维".into(),
+            role: role.into(),
+            ver: 1,
+            status: "active".into(),
+            export_policy: "allow".into(),
+        })
+        .unwrap();
+    }
+
+    fn snip(db: &Db, cmd: &str) -> String {
+        db.save_snippet(SnippetInput { id: None, name: cmd.into(), command: cmd.into(), tags: None }).unwrap().id
+    }
+
+    fn ids(rows: Vec<OplogRow>) -> Vec<(String, String, String)> {
+        rows.into_iter().map(|r| (r.entity, r.entity_id, r.op)).collect()
+    }
+
+    #[test]
+    fn 只能移到个人或团队空间() {
+        let db = db("move-bad-target");
+        let id = snip(&db, "x");
+        for bad in ["garbage", "", "team:", "personalx"] {
+            assert!(db.move_entity("snippet", &id, bad).is_err(), "{bad:?} 不该被接受");
+        }
+        assert_eq!(db.space_of("snippet", &id).unwrap(), PERSONAL);
+    }
+
+    #[test]
+    fn 团队表读写() {
+        let db = db("teams");
+        assert!(db.list_teams().unwrap().is_empty());
+        team(&db, "member");
+        let t = db.get_team("t1").unwrap().unwrap();
+        assert_eq!((t.name.as_str(), t.role.as_str(), t.ver), ("运维", "member", 1));
+        team(&db, "admin");
+        assert_eq!(db.list_teams().unwrap().len(), 1);
+        assert_eq!(db.get_team("t1").unwrap().unwrap().role, "admin");
+        assert!(db.get_team("nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn 指纹固定() {
+        let db = db("pins");
+        assert!(db.pin_get("t1", "u2").unwrap().is_none());
+        db.pin_set("t1", "u2", "fp-a", false).unwrap();
+        assert_eq!(db.pin_get("t1", "u2").unwrap(), Some(("fp-a".to_string(), false)));
+        db.pin_set("t1", "u2", "fp-a", true).unwrap();
+        assert_eq!(db.pin_get("t1", "u2").unwrap(), Some(("fp-a".to_string(), true)));
+        assert!(db.pin_get("t2", "u2").unwrap().is_none());
+    }
+
+    #[test]
+    fn 片段移入团队_新id_源空间墓碑() {
+        let db = db("move-snippet");
+        team(&db, "member");
+        let old = snip(&db, "uptime");
+        let pushed = db.oplog_after(0).unwrap().last().unwrap().seq;
+        let new = db.move_entity("snippet", &old, T).unwrap();
+        assert_ne!(new, old);
+        let all = db.list_snippets().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!((all[0].id.as_str(), all[0].space.as_str()), (new.as_str(), T));
+        assert_eq!(ids(db.oplog_after(pushed).unwrap()), vec![("snippet".into(), old.clone(), "del".into())]);
+        assert_eq!(ids(db.oplog_after_in(T, 0).unwrap()), vec![("snippet".into(), new.clone(), "put".into())]);
+        assert_eq!(db.space_of("snippet", &new).unwrap(), T);
+        assert_eq!(db.space_of("snippet", &old).unwrap(), "personal");
+    }
+
+    #[test]
+    fn 团队实体的编辑和删除记在团队空间() {
+        let db = db("edit-team");
+        team(&db, "member");
+        let id = db.move_entity("snippet", &snip(&db, "df"), T).unwrap();
+        let base = db.oplog_after(0).unwrap().len();
+        db.save_snippet(SnippetInput { id: Some(id.clone()), name: "df".into(), command: "df -h".into(), tags: None })
+            .unwrap();
+        db.delete_snippet(&id).unwrap();
+        assert_eq!(db.oplog_after(0).unwrap().len(), base, "不进个人流");
+        let team_ops = ids(db.oplog_after_in(T, 0).unwrap());
+        assert_eq!(team_ops[1..], [("snippet".into(), id.clone(), "put".into()), ("snippet".into(), id, "del".into())]);
+    }
+
+    #[test]
+    fn 使用计数不推进团队流() {
+        let db = db("bump");
+        team(&db, "member");
+        let id = db.move_entity("snippet", &snip(&db, "w"), T).unwrap();
+        let n = db.oplog_after_in(T, 0).unwrap().len();
+        db.bump_snippet(&id).unwrap();
+        assert_eq!(db.oplog_after_in(T, 0).unwrap().len(), n);
+        assert_eq!(db.list_snippets().unwrap()[0].use_count, 1);
+    }
+
+    #[test]
+    fn 只读团队拒绝本地修改() {
+        let db = db("readonly");
+        team(&db, "member");
+        let id = db.move_entity("snippet", &snip(&db, "ls"), T).unwrap();
+        team(&db, "readonly");
+        let e = db
+            .save_snippet(SnippetInput { id: Some(id.clone()), name: "x".into(), command: "rm".into(), tags: None })
+            .unwrap_err();
+        assert!(e.to_string().contains("只读"), "{e}");
+        assert!(db.delete_snippet(&id).is_err());
+        assert_eq!(db.list_snippets().unwrap()[0].command, "ls", "被拒的修改不能落库");
+        assert!(db.move_entity("snippet", &id, "personal").is_err(), "只读成员不能移出");
+        assert!(db.move_entity("snippet", &snip(&db, "p"), T).is_err(), "只读成员不能移入");
+    }
+
+    #[test]
+    fn 主机移入团队_引用改写() {
+        let db = db("move-host");
+        team(&db, "member");
+        let h = db
+            .save_host(HostInput {
+                id: None, name: "web".into(), addr: Some("10.0.0.1".into()), port: None,
+                user: None, group_id: None, tags: None, key_id: Some("k-personal".into()),
+            })
+            .unwrap();
+        let f = db
+            .insert_forward(&ForwardInput { kind: "L".into(), local_port: 8080, target: "x:80".into(), via_host_id: h.id.clone() })
+            .unwrap();
+        let new = db.move_entity("host", &h.id, T).unwrap();
+        let moved = db.get_host(&new).unwrap();
+        assert_eq!(moved.space, T);
+        assert_eq!(moved.key_id, None, "团队主机不能引用个人密钥");
+        let g = db.list_groups_in(T).unwrap();
+        assert_eq!(g.len(), 1, "团队里建了同名分组");
+        assert_eq!(moved.group_id, g[0].id);
+        assert!(db.list_forwards().unwrap().iter().any(|x| x.id == f.id && x.via_host_id == new), "个人转发跟到新 id");
+        assert!(db.get_host(&h.id).is_err());
+    }
+
+    #[test]
+    fn 清空团队空间_个人引用随之清理() {
+        let db = db("purge");
+        team(&db, "member");
+        let th = db
+            .save_host(HostInput {
+                id: None, name: "team-web".into(), addr: Some("10.0.0.2".into()), port: None,
+                user: None, group_id: None, tags: None, key_id: None,
+            })
+            .unwrap();
+        let th = db.move_entity("host", &th.id, T).unwrap();
+        let ts = db.move_entity("snippet", &snip(&db, "uptime"), T).unwrap();
+        let ps = snip(&db, "df -h");
+        let ph = db
+            .save_host(HostInput {
+                id: None, name: "mine".into(), addr: Some("10.0.0.3".into()), port: None,
+                user: None, group_id: None, tags: None, key_id: None,
+            })
+            .unwrap();
+        let via_team = db
+            .insert_forward(&ForwardInput { kind: "L".into(), local_port: 8081, target: "x:80".into(), via_host_id: th.clone() })
+            .unwrap();
+        let via_mine = db
+            .insert_forward(&ForwardInput { kind: "L".into(), local_port: 8082, target: "x:80".into(), via_host_id: ph.id.clone() })
+            .unwrap();
+        db.purge_space(T).unwrap();
+        assert!(db.get_host(&th).is_err());
+        let snips: Vec<String> = db.list_snippets().unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(snips, vec![ps.clone()], "只删团队的,个人的不动");
+        assert!(!snips.contains(&ts));
+        assert!(db.list_groups_in(T).unwrap().is_empty());
+        let fw: Vec<String> = db.list_forwards().unwrap().into_iter().map(|f| f.id).collect();
+        assert!(!fw.contains(&via_team.id), "经团队主机的个人转发随之删除");
+        assert!(fw.contains(&via_mine.id));
+        assert!(db.oplog_after_in(T, 0).unwrap().is_empty(), "团队 oplog 清掉");
+        assert!(!db.oplog_after_in(PERSONAL, 0).unwrap().is_empty(), "个人 oplog 不动");
+        assert!(db.purge_space(PERSONAL).is_err(), "不能清空个人空间");
+    }
+
+    #[test]
+    fn 团队分组单独列出() {
+        let db = db("team-groups");
+        team(&db, "member");
+        let g = db.group_by_name_or_create_in(T, "生产").unwrap();
+        assert!(db.list_groups().unwrap().iter().all(|x| x.id != g), "个人分组列表不含团队分组");
+        let tg = db.list_team_groups().unwrap();
+        assert_eq!(tg.len(), 1);
+        assert_eq!((tg[0].0.as_str(), tg[0].1.id.as_str(), tg[0].1.name.as_str()), (T, g.as_str(), "生产"));
+    }
+
+    #[test]
+    fn 远端条目按空间落地() {
+        let db = db("assign");
+        let s = Snippet { id: "rs1".into(), name: "n".into(), command: "c".into(), tags: vec![], use_count: 0,
+                          updated_at: "x".into(), space: "personal".into() };
+        db.upsert_snippet_raw(&s).unwrap();
+        db.assign_space("snippet", "rs1", T).unwrap();
+        assert_eq!(db.list_snippets().unwrap()[0].space, T);
+        let g1 = db.group_by_name_or_create_in(T, "生产").unwrap();
+        let g2 = db.group_by_name_or_create("生产").unwrap();
+        assert_ne!(g1, g2);
+        assert_eq!(db.group_by_name_or_create_in(T, "生产").unwrap(), g1);
+    }
+
+    #[test]
+    fn 同指纹密钥只在同空间内去重() {
+        let db = db("key-dedupe");
+        let meta = |id: &str| SshKeyMeta {
+            id: id.into(), name: "k".into(), algo: "ed25519".into(), fingerprint: "SHA256:same".into(),
+            public_key: "ssh-ed25519 AAAA".into(), sync_enabled: true, created_at: "x".into(), used_by_hosts: 0,
+            space: "personal".into(),
+        };
+        db.upsert_key_raw(&meta("kp"), b"enc").unwrap();
+        db.upsert_key_raw(&meta("kp2"), b"enc").unwrap();
+        assert_eq!(db.list_keys().unwrap().len(), 1, "个人空间内同指纹去重");
+        db.upsert_key_raw_in(T, &meta("kt"), b"enc").unwrap();
+        assert_eq!(db.list_keys().unwrap().len(), 2, "团队里的同一把钥匙是另一条实体");
+    }
+
+    #[test]
+    fn 空间隔离判定() {
+        let db = db("conflict");
+        team(&db, "member");
+        let mine = snip(&db, "secret");
+        assert!(db.space_conflict(T, "snippet", &mine).unwrap(), "团队流撞个人实体");
+        assert!(!db.space_conflict("personal", "snippet", &mine).unwrap());
+        assert!(!db.space_conflict(T, "snippet", "unknown").unwrap());
+        // 已删除、只剩个人版本行的也算
+        db.delete_snippet(&mine).unwrap();
+        assert!(db.space_conflict(T, "snippet", &mine).unwrap());
+        // 团队里的实体在个人流里出现同样拒收
+        let t = db.move_entity("snippet", &snip(&db, "t"), T).unwrap();
+        assert!(db.space_conflict("personal", "snippet", &t).unwrap());
+        assert!(!db.space_conflict(T, "snippet", &t).unwrap());
     }
 }

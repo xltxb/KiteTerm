@@ -6,6 +6,9 @@ import { useSessionStore } from "@/stores/session";
 import { useUiStore } from "@/stores/ui";
 import type { Snippet } from "@/types";
 import { confirmAction } from "@/lib/dialog";
+import { MoveSpaceButton, SpaceBadge, SpaceFilter } from "@/components/SpaceControls";
+import { useTeamsStore } from "@/stores/teams";
+import { filterBySpace, readonlyReason } from "@/lib/spaces";
 
 function SnippetModal({ edit, onClose }: { edit?: Snippet; onClose: () => void }) {
   const saveSnippet = useDataStore((s) => s.saveSnippet);
@@ -57,11 +60,13 @@ export function SnippetsScreen() {
   const [editSnip, setEditSnip] = useState<Snippet | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
 
+  const { teams, filter: spaceFilter } = useTeamsStore();
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return snippets;
-    return snippets.filter((s) => (s.name + " " + s.command + " " + s.tags.join(" ")).toLowerCase().includes(q));
-  }, [snippets, query]);
+    const bySpace = filterBySpace(snippets, spaceFilter);
+    if (!q) return bySpace;
+    return bySpace.filter((s) => (s.name + " " + s.command + " " + s.tags.join(" ")).toLowerCase().includes(q));
+  }, [snippets, query, spaceFilter]);
 
   const run = async (id: string, command: string) => {
     await bumpSnippet(id);
@@ -77,26 +82,34 @@ export function SnippetsScreen() {
     <div className="screen vscroll">
       <div className="screen-inner wide">
         <ScreenHeader eyebrow="SNIPPETS" title="命令片段" screen="snippets">
+          <SpaceFilter />
           <TextInput className="search" placeholder="搜索片段…" value={query} onChange={(e) => setQuery(e.target.value)} />
           <Button variant="primary" onClick={() => setShowNew(true)}>新建片段</Button>
         </ScreenHeader>
 
         <div className="grid-2">
-          {filtered.map((s) => (
+          {filtered.map((s) => {
+            const ro = readonlyReason(s.space, teams);
+            const dim = ro ? { opacity: 0.35, cursor: "not-allowed" } : undefined;
+            return (
             <div key={s.id} className="card hover-card col gap-10 pad-card">
               <div className="row gap-8">
-                <span className="grow w-bold fs-md t-strong">{s.name}</span>
+                <span className="grow row gap-6 w-bold fs-md t-strong">{s.name}<SpaceBadge space={s.space} /></span>
                 <span className="fs-xs t-faint">用过 {s.useCount} 次</span>
+                <MoveSpaceButton entity="snippet" id={s.id} space={s.space} />
                 <div
                   className="icon-action sm"
-                  onClick={() => setEditSnip(s)}
-                  title="编辑"
+                  onClick={() => !ro && setEditSnip(s)}
+                  title={ro ?? "编辑"}
+                  style={dim}
                 >
                   <Pencil size={13} />
                 </div>
                 <div
                   className="icon-action sm"
-                  onClick={async () => { if (await confirmAction(`删除片段「${s.name}」?`, "删除片段")) await deleteSnippet(s.id); }}
+                  title={ro ?? "删除"}
+                  style={dim}
+                  onClick={async () => { if (!ro && await confirmAction(`删除片段「${s.name}」?`, "删除片段")) await deleteSnippet(s.id); }}
                 >
                   <Trash2 size={13} />
                 </div>
@@ -122,7 +135,8 @@ export function SnippetsScreen() {
                 <Button variant="secondary" onClick={() => void run(s.id, s.command)}>运行</Button>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
 
         {filtered.length === 0 && (

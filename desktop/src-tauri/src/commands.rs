@@ -481,6 +481,78 @@ pub fn identity_info(state: State<AppState>) -> Result<Option<crate::identity::I
     crate::identity::info(&state.db, &state.vault)
 }
 
+// ---- 团队空间 ----
+
+#[tauri::command]
+pub fn team_list(state: State<AppState>) -> Result<Vec<crate::db::TeamRow>> {
+    state.db.list_teams()
+}
+
+/// 各团队空间的分组,返回 [{space, id, name, sort}]
+#[tauri::command]
+pub fn team_groups(state: State<AppState>) -> Result<Vec<serde_json::Value>> {
+    Ok(state
+        .db
+        .list_team_groups()?
+        .into_iter()
+        .map(|(space, g)| serde_json::json!({ "space": space, "id": g.id, "name": g.name, "sort": g.sort }))
+        .collect())
+}
+
+/// 上次团队同步的错误 `[(tid, 错误)]`
+#[tauri::command]
+pub fn team_sync_errors(state: State<AppState>) -> Result<Vec<(String, String)>> {
+    Ok(state
+        .db
+        .kv_get(sync::KV_TEAM_ERRORS)?
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn team_create(state: State<'_, AppState>, name: String) -> Result<crate::db::TeamRow> {
+    sync::team_create(&state.db, &state.vault, &name).await
+}
+
+#[tauri::command]
+pub async fn team_invite(state: State<'_, AppState>, tid: String, role: String) -> Result<String> {
+    sync::team_invite(&state.db, &state.vault, &tid, &role).await
+}
+
+#[tauri::command]
+pub async fn team_join(state: State<'_, AppState>, link: String) -> Result<crate::db::TeamRow> {
+    sync::team_join(&state.db, &state.vault, &link).await
+}
+
+/// 移除成员:平台撤权后轮换团队密钥并强制压实
+#[tauri::command]
+pub async fn team_remove_member(state: State<'_, AppState>, tid: String, uid: String) -> Result<()> {
+    sync::team_remove_member(&state.db, &state.vault, &tid, &uid).await
+}
+
+#[tauri::command]
+pub async fn team_roster(state: State<'_, AppState>, tid: String) -> Result<Vec<crate::team_sync::RosterEntry>> {
+    sync::team_roster(&state.db, &state.vault, &tid).await
+}
+
+/// 核对安全码后确认没有邀请证明的待确认成员
+#[tauri::command]
+pub async fn team_confirm_member(state: State<'_, AppState>, tid: String, uid: String, role: String) -> Result<()> {
+    sync::team_confirm_member(&state.db, &state.vault, &tid, &uid, &role).await
+}
+
+/// 身份指纹与本机固定值不一致的成员(红色告警)
+#[tauri::command]
+pub fn team_fp_alerts(state: State<AppState>, tid: String) -> Result<Vec<String>> {
+    crate::team_sync::fp_alerts(&state.db, &tid)
+}
+
+/// 把主机 / 密钥 / 片段移到另一个空间(个人 ↔ 团队),返回新 id
+#[tauri::command]
+pub fn team_move_entity(state: State<AppState>, entity: String, id: String, target: String) -> Result<String> {
+    state.db.move_entity(&entity, &id, &target)
+}
+
 #[tauri::command]
 pub fn sync_set_device_label(
     state: State<AppState>,
