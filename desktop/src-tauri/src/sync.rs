@@ -1342,6 +1342,25 @@ mod store_tests {
     }
 
     #[tokio::test]
+    async fn 团队空间的变更不进个人同步() {
+        let store = MemStore::new();
+        let (a, va) = device("space-a", 1);
+        let (b, vb) = device("space-b", 2);
+        snip(&a, "查磁盘", "df -h");
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        let before = store.keys();
+        a.oplog_append_in("team:t1", "snippet", "ts1", "put",
+            Some(r#"{"id":"ts1","name":"团队","command":"uptime","tags":[],"useCount":0,"updatedAt":"x"}"#.into()))
+            .unwrap();
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        let after: Vec<String> = store.keys().into_iter().filter(|k| !k.ends_with("manifest.json")).collect();
+        let before: Vec<String> = before.into_iter().filter(|k| !k.ends_with("manifest.json")).collect();
+        assert_eq!(after, before, "团队条目不得作为个人 oplog 推送");
+        sync_space(&b, &vb, &store, "users/u1", &opts()).await.unwrap();
+        assert_eq!(names(&b), vec!["df -h"]);
+    }
+
+    #[tokio::test]
     async fn memstore_两台设备互相同步() {
         let store = MemStore::new();
         let (a, va) = device("two-a", 1);
