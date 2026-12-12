@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { ipc } from "@/ipc";
 import { Badge, Button, Segmented, Switch } from "@/components/ui";
-import { confirmAction } from "@/lib/dialog";
-import type { BridgeActivity, BridgeClient, BridgeStatus } from "@/types";
+import { confirmAction, showError } from "@/lib/dialog";
+import { MCP_CLIENTS, mcpConfig, type McpClient } from "@/lib/mcpConfig";
+import type { BridgeActivity, BridgeCliInfo, BridgeClient, BridgeStatus } from "@/types";
 
 const ACTION_LABEL: Record<string, string> = { screen_read: "读屏", screen_denied: "拒绝读屏", command_run: "只读执行", command_approved: "批准执行", command_denied: "拒绝执行" };
 const ACTIVITY_SHOWN = 20;
@@ -13,7 +14,8 @@ function when(iso: string | null): string {
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
 }
 
-/** 设置 → 外部工具 (#79):本机接口总开关(默认关)、已配对的工具与撤销;读屏许可与活动日志 (#81) */
+/** 设置 → 外部工具 (#79):本机接口总开关(默认关)、已配对的工具与撤销;读屏许可与活动日志 (#81);
+ *  命令行工具与 MCP 配置 (#85) */
 export function BridgeSection() {
   const [status, setStatus] = useState<BridgeStatus | null>(null);
   const [clients, setClients] = useState<BridgeClient[]>([]);
@@ -21,6 +23,9 @@ export function BridgeSection() {
   const [showAll, setShowAll] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [cli, setCli] = useState<BridgeCliInfo | null>(null);
+  const [mcpClient, setMcpClient] = useState<McpClient>("claude");
+  const [copied, setCopied] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -31,6 +36,10 @@ export function BridgeSection() {
     } catch (e) {
       setError(String(e));
     }
+  }, []);
+
+  useEffect(() => {
+    ipc.bridgeCliInfo().then(setCli, () => {});
   }, []);
 
   useEffect(() => {
@@ -62,6 +71,27 @@ export function BridgeSection() {
       setError(String(e));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const installCli = async () => {
+    try {
+      setCli(await ipc.bridgeInstallCli());
+    } catch (e) {
+      await showError(`安装命令行工具失败:${String(e)}`);
+    }
+  };
+
+  const snippet = cli ? mcpConfig(mcpClient, cli.path, cli.os) : null;
+  const copySnippet = async () => {
+    if (!snippet) return;
+    try {
+      // 数据已在手,点击时直接写剪贴板 (#66)
+      await navigator.clipboard.writeText(snippet.text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch (e) {
+      await showError(`复制失败:${String(e)}`);
     }
   };
 
@@ -120,6 +150,65 @@ export function BridgeSection() {
           onChange={(v) => void setPolicy(v)}
         />
       </div>
+
+      {cli && (
+        <>
+          <div className="settings-row">
+            <div className="grow lh-snug">
+              <div className="w-semi fs-md t-strong">命令行工具 kite</div>
+              {cli.exists ? (
+                <div className="fs-sm t-faint mono ellipsis">{cli.path}</div>
+              ) : (
+                <div className="fs-sm t-danger">没有找到 kite(开发版需先构建,安装包里会随应用一起安装)</div>
+              )}
+              {cli.linked && cli.linkDirOnPath && cli.linkPath && (
+                <div className="fs-sm t-muted">
+                  已链接到 <span className="mono">{cli.linkPath}</span>,终端里可以直接输入 kite
+                </div>
+              )}
+              {cli.linked && !cli.linkDirOnPath && cli.linkPath && (
+                <div className="fs-sm t-muted">
+                  已链接到 <span className="mono">{cli.linkPath}</span>,但该目录不在 PATH 里:在 shell 配置里加{" "}
+                  <span className="mono">export PATH="$HOME/.local/bin:$PATH"</span> 后才能直接输入 kite
+                </div>
+              )}
+            </div>
+            {cli.linkPath &&
+              cli.exists &&
+              (cli.linked ? (
+                <Badge color="success" dot>
+                  已安装
+                </Badge>
+              ) : (
+                <Button variant="ghost" onClick={() => void installCli()}>
+                  安装命令行工具
+                </Button>
+              ))}
+          </div>
+          <div className="settings-row">
+            <div className="grow lh-snug">
+              <div className="w-semi fs-md t-strong">MCP 配置</div>
+              <div className="fs-sm t-faint">{snippet?.hint}</div>
+            </div>
+            <Segmented
+              options={MCP_CLIENTS.map((c) => ({ value: c.id, label: c.label }))}
+              value={mcpClient}
+              onChange={(v) => setMcpClient(v)}
+            />
+          </div>
+          {snippet && (
+            <div className="row gap-8 mt-8">
+              <pre className="grow mono fs-sm mcp-snippet">{snippet.text}</pre>
+              <Button variant="ghost" onClick={() => void copySnippet()}>
+                {copied ? "已复制" : "复制"}
+              </Button>
+            </div>
+          )}
+          <div className="fs-sm t-faint lh-snug py-6">
+            使用前先在终端运行 <span className="mono">kite pair --name 工具名</span> 完成配对。三家客户端默认的工具超时可能短于等你批准的时间,上面的配置已调到 600 秒
+          </div>
+        </>
+      )}
 
       {clients.length > 0 && (
         <>

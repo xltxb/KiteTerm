@@ -125,6 +125,18 @@ pub async fn bridge_set_screen_policy(svc: Svc<'_>, policy: ScreenPolicy) -> Res
     Ok(svc.status().await)
 }
 
+/// 随包分发的 `kite`:路径、是否存在、软链状态(设置页「复制 MCP 配置」「安装命令行工具」用)
+#[tauri::command]
+pub fn bridge_cli_info() -> Result<super::cli::CliInfo> {
+    super::cli::current()
+}
+
+/// macOS / Linux:在 `~/.local/bin/kite` 建指向当前 `kite` 的软链
+#[tauri::command]
+pub fn bridge_install_cli() -> Result<super::cli::CliInfo> {
+    super::cli::install_current()
+}
+
 #[tauri::command]
 pub fn bridge_activity(svc: Svc<'_>) -> Result<Vec<Activity>> {
     activity::list(&svc.db)

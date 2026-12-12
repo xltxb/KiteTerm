@@ -157,6 +157,10 @@ export interface KiteIpc {
   bridgeScreenConsentRespond(id: string, allow: boolean): Promise<boolean>;
   bridgeSetScreenPolicy(policy: "ask" | "always"): Promise<BridgeStatus>;
   bridgeActivity(): Promise<BridgeActivity[]>;
+  /** 随包分发的 kite 的路径与软链状态 (#85) */
+  bridgeCliInfo(): Promise<import("@/types").BridgeCliInfo>;
+  /** macOS / Linux:在 ~/.local/bin/kite 建软链 */
+  bridgeInstallCli(): Promise<import("@/types").BridgeCliInfo>;
   /** 空闲检查应答:error 为 null 表示终端空闲 */
   bridgeIdleReply(reqId: string, error: string | null): Promise<unknown>;
   /** 上报 AI 分步任务占用会话(外部工具这时不能在该会话执行命令) */

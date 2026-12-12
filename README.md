@@ -38,8 +38,9 @@ pnpm install:desktop        # 等价于 pnpm -C desktop install
 # 桌面应用(需 Rust 工具链)—— 唯一的运行方式
 pnpm tauri dev
 
-# 构建(macOS 产出 .app/.dmg;Windows 产出 .msi/.nsis,需在对应系统上执行)
-pnpm tauri build
+# 构建安装包(macOS 产出 .app/.dmg;Windows 产出 .msi/.nsis,需在对应系统上执行)
+#   会先编译 kite 命令行并作为 sidecar 一起打包;直接用 pnpm tauri build 则不含 kite
+pnpm tauri:build
 
 # 应用内平台地址固定为 https://m.kiteterm.com,不提供修改入口;
 #   本地联调用 KITE_PLATFORM_URL=http://127.0.0.1:8787 pnpm tauri dev 覆盖(公网地址强制 https,http 仅限本机)
@@ -145,7 +146,7 @@ desktop/                    ── 客户端(macOS / Windows 桌面端)
   闸门:连续失败 2 次或满 12 步交回给你;自动执行的步骤 30 秒超时,批准的步骤不限时,在终端按 Ctrl-C 可中断。
   目前仅支持 SSH 会话,且远端登录 shell 需为 bash、zsh、sh 等 POSIX 系(起任务前会检查) ✅
 - **外部工具(本地 CLI / MCP)**(设计见 `docs/design/2026-12-11-local-cli-mcp-design.md`,分 8 步落地,
-  当前完成第 6 步:传输、配对与令牌;查看主机与会话;读屏;执行命令与审批;MCP 服务端):
+  已完成第 7 步:传输、配对与令牌;查看主机与会话;读屏;执行命令与审批;MCP 服务端;打包分发):
   - 「设置 → 外部工具」里的**总开关默认关**,打开后才监听本机接口;关闭即停止监听并断开所有连接。
   - 端点只对本机当前用户开放:macOS 为应用数据目录下 `bridge/kite.sock`(目录 0700、socket 0600,接入时再核对对端 uid);
     Windows 为命名管道,只授权当前用户、拒绝远程客户端,并防止同名管道被抢先创建。
@@ -190,6 +191,9 @@ desktop/                    ── 客户端(macOS / Windows 桌面端)
     - 三家客户端都不会因进度通知延长超时,需批准的命令最长等 600 秒,**请把客户端的工具超时调到 600 秒以上**:
       Claude Code 在服务端配置里加 `"timeout": 600000`(或设 `MCP_TOOL_TIMEOUT=600000`),Codex 加 `tool_timeout_sec = 600`,
       OpenCode 当前版本默认 12 小时不用改。各家的完整配置写法见设计文档第八节。
+  - `kite` 随安装包一起分发(macOS 在 `KiteTerm.app/Contents/MacOS/kite`,Windows 在安装目录 `kite.exe`)。
+    「设置 → 外部工具」显示它的完整路径,「MCP 配置」按这个路径生成 Claude Code / Codex / OpenCode 的配置片段(已含 600 秒超时),
+    可一键复制;macOS / Linux 另有「安装命令行工具」,在 `~/.local/bin/kite` 建软链,方便在终端里直接输入 `kite`。
   - 受管理平台开关 `cli_bridge`(与 `ai` 取与)约束:关闭后每个请求都返回 `BRIDGE_DISABLED` 并断开,
     桌面端在下一次拉取开关(≤60 秒)时停止监听,重新开放后自动恢复。
 

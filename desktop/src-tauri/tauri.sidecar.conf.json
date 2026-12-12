@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeBuildCommand": "node scripts/buildKite.mjs && pnpm build"
+  },
+  "bundle": {
+    "externalBin": ["binaries/kite"]
+  }
+}

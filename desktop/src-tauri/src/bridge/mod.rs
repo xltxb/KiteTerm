@@ -3,6 +3,7 @@
 //! 目前有传输、配对与令牌(#79),列主机、列会话与平台开关 `cliBridge`(#80),读屏(#81);执行命令在后续步骤加入。
 
 pub mod activity;
+pub mod cli;
 pub mod pairing;
 pub mod screen;
 pub mod server;

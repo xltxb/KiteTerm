@@ -152,6 +152,8 @@ export function createTauriIpc(): KiteIpc {
     bridgeScreenConsentRespond: (id, allow) => invoke("bridge_screen_consent_respond", { id, allow }),
     bridgeSetScreenPolicy: (policy) => invoke("bridge_set_screen_policy", { policy }),
     bridgeActivity: () => invoke("bridge_activity"),
+    bridgeCliInfo: () => invoke("bridge_cli_info"),
+    bridgeInstallCli: () => invoke("bridge_install_cli"),
     bridgeIdleReply: (reqId, error) => invoke("bridge_idle_reply", { reqId, error }),
     bridgeSetLease: (sessionId, on) => invoke("bridge_set_lease", { sessionId, on }),
     onBridgeIdleCheck: (cb) => sub("bridge://idle-check", cb),

@@ -5,6 +5,8 @@
 node_modules/
 dist/
 desktop/src-tauri/target/
+# 打包前由 scripts/buildKite.mjs 生成的 kite sidecar
+desktop/src-tauri/binaries/
 desktop/src-tauri/gen/
 tsconfig.tsbuildinfo
 

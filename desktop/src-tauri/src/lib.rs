@@ -112,6 +112,8 @@ pub fn run() {
             bridge::commands::bridge_screen_consent_respond,
             bridge::commands::bridge_set_screen_policy,
             bridge::commands::bridge_activity,
+            bridge::commands::bridge_cli_info,
+            bridge::commands::bridge_install_cli,
             commands::list_groups,
             commands::create_group,
             commands::rename_group,

@@ -1179,3 +1179,16 @@
 
 /* 外部命令可能仍在运行 (#83):与失败提示同位置,换成警示色;两者同时出现时错开 */
 .bridge-stale-hint { background: var(--warning-subtle); color: var(--warning-text); bottom: 48px; }
+
+/* 设置 → 外部工具:MCP 配置片段 (#85) */
+.mcp-snippet {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-sunken);
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 220px;
+  overflow: auto;
+  user-select: text;
+}
