@@ -194,18 +194,18 @@ mod tests {
         seed(&db);
         let p = crate::team_platform::HttpPlatform::with_base(&db, &v, base.clone());
         assert!(p.list_teams().await.unwrap_err().to_string().starts_with("DEVICE_REVOKED"));
-        assert!(db.list_groups().unwrap().is_empty());
+        assert!(db.kv_get("sync_mk_enc").unwrap().is_none());
 
         let (db2, v2) = logged_in("devices-creds");
         seed(&db2);
         let e = account::sync_credentials_at(&db2, &v2, &base).await.unwrap_err().to_string();
         assert!(e.starts_with("DEVICE_REVOKED"), "{e}");
-        assert!(db2.list_groups().unwrap().is_empty());
+        assert!(db2.kv_get("sync_mk_enc").unwrap().is_none());
 
         let (db3, v3) = logged_in("devices-me");
         seed(&db3);
         assert!(account::refresh_at(&db3, &v3, &base).await.unwrap_err().to_string().starts_with("DEVICE_REVOKED"));
-        assert!(db3.list_groups().unwrap().is_empty());
+        assert!(db3.kv_get("sync_mk_enc").unwrap().is_none());
     }
 
     #[tokio::test]
