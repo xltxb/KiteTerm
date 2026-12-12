@@ -5,6 +5,8 @@ use std::sync::Arc;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
+use super::activity::{self, Activity};
+use super::screen::{self, ConsentPrompt, ScreenPolicy, ScreenRequest, Snapshot};
 use super::server::{PairPrompt, Ui};
 use super::{store, BridgeService, BridgeStatus};
 use crate::error::Result;
@@ -12,6 +14,10 @@ use crate::error::Result;
 pub const EV_PAIR_REQUEST: &str = "bridge://pair-request";
 pub const EV_PAIR_CLOSED: &str = "bridge://pair-closed";
 pub const EV_CLIENTS_CHANGED: &str = "bridge://clients-changed";
+pub const EV_SCREEN_REQUEST: &str = "bridge://screen-request";
+pub const EV_SCREEN_CONSENT: &str = "bridge://screen-consent";
+pub const EV_SCREEN_CONSENT_CLOSED: &str = "bridge://screen-consent-closed";
+pub const EV_ACTIVITY_CHANGED: &str = "bridge://activity-changed";
 
 pub struct TauriUi(pub AppHandle);
 
@@ -24,6 +30,18 @@ impl Ui for TauriUi {
     }
     fn clients_changed(&self) {
         let _ = self.0.emit(EV_CLIENTS_CHANGED, ());
+    }
+    fn screen_request(&self, r: &ScreenRequest) {
+        let _ = self.0.emit(EV_SCREEN_REQUEST, r);
+    }
+    fn screen_consent(&self, p: &ConsentPrompt) {
+        let _ = self.0.emit(EV_SCREEN_CONSENT, p);
+    }
+    fn screen_consent_closed(&self, id: &str) {
+        let _ = self.0.emit(EV_SCREEN_CONSENT_CLOSED, id);
+    }
+    fn activity_changed(&self) {
+        let _ = self.0.emit(EV_ACTIVITY_CHANGED, ());
     }
 }
 
@@ -64,6 +82,32 @@ pub fn bridge_revoke(svc: Svc<'_>, id: String) -> Result<bool> {
 #[tauri::command]
 pub fn bridge_revoke_all(svc: Svc<'_>) -> Result<()> {
     svc.bridge().revoke_all()
+}
+
+/// 前端回传屏幕(`snapshot` 与 `error` 二选一)。请求已超时返回 false。
+#[tauri::command]
+pub fn bridge_screen_reply(svc: Svc<'_>, req_id: String, snapshot: Option<Snapshot>, error: Option<String>) -> bool {
+    let r = match snapshot {
+        Some(s) => Ok(s),
+        None => Err(error.unwrap_or_else(|| "未知错误".into())),
+    };
+    svc.bridge().screen_reply(&req_id, r)
+}
+
+#[tauri::command]
+pub fn bridge_screen_consent_respond(svc: Svc<'_>, id: String, allow: bool) -> bool {
+    svc.bridge().respond_screen_consent(&id, allow)
+}
+
+#[tauri::command]
+pub async fn bridge_set_screen_policy(svc: Svc<'_>, policy: ScreenPolicy) -> Result<BridgeStatus> {
+    screen::set_policy(&svc.db, policy)?;
+    Ok(svc.status().await)
+}
+
+#[tauri::command]
+pub fn bridge_activity(svc: Svc<'_>) -> Result<Vec<Activity>> {
+    activity::list(&svc.db)
 }
 
 /// 前端切换标签时上报当前活动会话(`list_sessions` 的 `active`)

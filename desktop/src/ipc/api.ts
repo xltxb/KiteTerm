@@ -5,6 +5,7 @@ import type {
   AiProvider,
   AiSettings,
   AppSettings,
+  BridgeActivity,
   BridgeClient,
   BridgeStatus,
   CertDnsRecord,
@@ -146,6 +147,20 @@ export interface KiteIpc {
   onBridgePairRequest(cb: (p: import("@/lib/bridgePair").PairPrompt) => void): Unsubscribe;
   onBridgePairClosed(cb: (id: string) => void): Unsubscribe;
   onBridgeClientsChanged(cb: () => void): Unsubscribe;
+  // 读屏 #81
+  /** 回传屏幕(snapshot 与 error 二选一);后端已超时返回 false */
+  bridgeScreenReply(
+    reqId: string,
+    snapshot: import("@/lib/readScreen").ScreenSnapshot | null,
+    error: string | null,
+  ): Promise<boolean>;
+  bridgeScreenConsentRespond(id: string, allow: boolean): Promise<boolean>;
+  bridgeSetScreenPolicy(policy: "ask" | "always"): Promise<BridgeStatus>;
+  bridgeActivity(): Promise<BridgeActivity[]>;
+  onBridgeScreenRequest(cb: (r: import("@/lib/bridgeScreen").ScreenRequest) => void): Unsubscribe;
+  onBridgeScreenConsent(cb: (p: import("@/lib/bridgePair").ConsentPrompt) => void): Unsubscribe;
+  onBridgeScreenConsentClosed(cb: (id: string) => void): Unsubscribe;
+  onBridgeActivityChanged(cb: () => void): Unsubscribe;
 
   // ---- recording ----
   startRecording(sessionId: string): Promise<void>;

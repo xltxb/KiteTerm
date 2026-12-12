@@ -1,4 +1,4 @@
-/** 配对弹窗的状态 (#79),与 React 解耦以便测试。
+/** 配对弹窗 (#79) 与读屏许可弹窗 (#81) 的状态,与 React 解耦以便测试。
  *
  *  - 后端同一时刻只受理一个配对请求,所以只有一个弹窗;新请求直接替换。
  *  - 后端可以主动关闭(超时、命令行断开),此时给出说明而不是悄悄消失。
@@ -14,33 +14,57 @@ export interface PairPrompt {
   exe: string | null;
 }
 
-export interface PairView {
-  prompt: PairPrompt | null;
+/** 读屏许可弹窗 (#81) */
+export interface ConsentPrompt {
+  id: string;
+  clientName: string;
+  sessionId: string;
+  hostName: string;
+}
+
+export interface PromptView<P> {
+  prompt: P | null;
   /** 弹窗非正常消失时给用户的说明 */
   notice: string | null;
 }
 
 export const NOTICE_CLOSED = "配对请求已取消或超时";
 export const NOTICE_EXPIRED = "配对请求已失效,请在命令行重新运行 kite pair";
+export const NOTICE_CONSENT_CLOSED = "读屏请求已取消或超时";
+export const NOTICE_CONSENT_EXPIRED = "读屏请求已失效,没有读取屏幕";
+
+export type PairView = PromptView<PairPrompt>;
 
 export function createPairPrompts(respond: (id: string, approve: boolean) => Promise<boolean>) {
-  let view: PairView = { prompt: null, notice: null };
+  return createPrompts<PairPrompt>(respond, NOTICE_CLOSED, NOTICE_EXPIRED);
+}
+
+export function createConsentPrompts(respond: (id: string, allow: boolean) => Promise<boolean>) {
+  return createPrompts<ConsentPrompt>(respond, NOTICE_CONSENT_CLOSED, NOTICE_CONSENT_EXPIRED);
+}
+
+function createPrompts<P extends { id: string }>(
+  respond: (id: string, approve: boolean) => Promise<boolean>,
+  closedNotice: string,
+  expiredNotice: string,
+) {
+  let view: PromptView<P> = { prompt: null, notice: null };
   let busy: string | null = null;
   const subs = new Set<() => void>();
-  const set = (v: PairView) => {
+  const set = (v: PromptView<P>) => {
     view = v;
     subs.forEach((cb) => cb());
   };
 
   return {
     view: () => view,
-    request(p: PairPrompt) {
+    request(p: P) {
       busy = null;
       set({ prompt: p, notice: null });
     },
     closed(id: string) {
       if (view.prompt?.id !== id) return;
-      set({ prompt: null, notice: NOTICE_CLOSED });
+      set({ prompt: null, notice: closedNotice });
     },
     async respond(approve: boolean) {
       const p = view.prompt;
@@ -55,7 +79,7 @@ export function createPairPrompts(respond: (id: string, approve: boolean) => Pro
       // 等待期间弹窗已换成别的请求:结果只属于旧请求
       if (view.prompt?.id !== p.id) return;
       busy = null;
-      set({ prompt: null, notice: ok ? null : NOTICE_EXPIRED });
+      set({ prompt: null, notice: ok ? null : expiredNotice });
     },
     dismissNotice() {
       if (view.notice) set({ ...view, notice: null });
@@ -70,3 +94,4 @@ export function createPairPrompts(respond: (id: string, approve: boolean) => Pro
 }
 
 export type PairPrompts = ReturnType<typeof createPairPrompts>;
+export type ConsentPrompts = ReturnType<typeof createConsentPrompts>;

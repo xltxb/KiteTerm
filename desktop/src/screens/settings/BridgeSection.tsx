@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { ipc } from "@/ipc";
-import { Badge, Button, Switch } from "@/components/ui";
+import { Badge, Button, Segmented, Switch } from "@/components/ui";
 import { confirmAction } from "@/lib/dialog";
-import type { BridgeClient, BridgeStatus } from "@/types";
+import type { BridgeActivity, BridgeClient, BridgeStatus } from "@/types";
+
+const ACTION_LABEL: Record<string, string> = { screen_read: "读屏", screen_denied: "拒绝读屏" };
+const ACTIVITY_SHOWN = 20;
 
 function when(iso: string | null): string {
   if (!iso) return "从未使用";
@@ -10,18 +13,21 @@ function when(iso: string | null): string {
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
 }
 
-/** 设置 → 外部工具 (#79):本机接口总开关(默认关)、已配对的工具与撤销 */
+/** 设置 → 外部工具 (#79):本机接口总开关(默认关)、已配对的工具与撤销;读屏许可与活动日志 (#81) */
 export function BridgeSection() {
   const [status, setStatus] = useState<BridgeStatus | null>(null);
   const [clients, setClients] = useState<BridgeClient[]>([]);
+  const [activity, setActivity] = useState<BridgeActivity[]>([]);
+  const [showAll, setShowAll] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
-      const [s, c] = await Promise.all([ipc.bridgeStatus(), ipc.bridgeClients()]);
+      const [s, c, a] = await Promise.all([ipc.bridgeStatus(), ipc.bridgeClients(), ipc.bridgeActivity()]);
       setStatus(s);
       setClients(c);
+      setActivity(a);
     } catch (e) {
       setError(String(e));
     }
@@ -29,8 +35,21 @@ export function BridgeSection() {
 
   useEffect(() => {
     void refresh();
-    return ipc.onBridgeClientsChanged(() => void refresh());
+    const a = ipc.onBridgeClientsChanged(() => void refresh());
+    const b = ipc.onBridgeActivityChanged(() => void ipc.bridgeActivity().then(setActivity, () => {}));
+    return () => {
+      a();
+      b();
+    };
   }, [refresh]);
+
+  const setPolicy = async (policy: "ask" | "always") => {
+    try {
+      setStatus(await ipc.bridgeSetScreenPolicy(policy));
+    } catch (e) {
+      setError(String(e));
+    }
+  };
 
   const toggle = async (on: boolean) => {
     if (busy) return;
@@ -85,6 +104,23 @@ export function BridgeSection() {
       )}
       {error && <div className="alert alert-danger mt-8">{error}</div>}
 
+      <div className="settings-row">
+        <div className="grow lh-snug">
+          <div className="w-semi fs-md t-strong">读屏许可</div>
+          <div className="fs-sm t-faint">
+            屏幕与回滚里的内容会交给外部工具及其 AI 服务商;私钥块与常见令牌会尽量隐藏,但不能保证
+          </div>
+        </div>
+        <Segmented
+          options={[
+            { value: "ask", label: "每个会话首次确认" },
+            { value: "always", label: "始终允许" },
+          ]}
+          value={status?.screenPolicy ?? "ask"}
+          onChange={(v) => void setPolicy(v)}
+        />
+      </div>
+
       {clients.length > 0 && (
         <>
           <div className="row mt-12">
@@ -113,6 +149,29 @@ export function BridgeSection() {
               </Button>
             </div>
           ))}
+        </>
+      )}
+      {activity.length > 0 && (
+        <>
+          <div className="row mt-12">
+            <span className="grow fs-sm t-faint">活动日志(最近 {activity.length} 条)</span>
+          </div>
+          {(showAll ? activity : activity.slice(0, ACTIVITY_SHOWN)).map((a) => (
+            <div key={a.id} className="row gap-8 fs-sm lh-snug py-6">
+              <span className="t-faint mono">{when(a.at)}</span>
+              <span className="t-strong">{a.clientName}</span>
+              <span className={a.action === "screen_denied" ? "t-danger" : "t-muted"}>
+                {ACTION_LABEL[a.action] ?? a.action}
+              </span>
+              <span className="t-muted">{a.hostName}</span>
+              <span className="grow t-faint ellipsis">{a.detail}</span>
+            </div>
+          ))}
+          {!showAll && activity.length > ACTIVITY_SHOWN && (
+            <span className="fs-sm t-accent clickable" onClick={() => setShowAll(true)}>
+              显示全部 {activity.length} 条
+            </span>
+          )}
         </>
       )}
     </div>

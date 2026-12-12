@@ -1,8 +1,10 @@
 //! 本机桥:让 `kite` 命令行与 MCP 客户端访问桌面端(设计见 docs/design/2026-12-11-local-cli-mcp-design.md)。
 //!
-//! 目前有传输、配对与令牌(#79),以及列主机、列会话与平台开关 `cliBridge`(#80);读屏与执行命令在后续步骤加入。
+//! 目前有传输、配对与令牌(#79),列主机、列会话与平台开关 `cliBridge`(#80),读屏(#81);执行命令在后续步骤加入。
 
+pub mod activity;
 pub mod pairing;
+pub mod screen;
 pub mod server;
 pub mod store;
 
@@ -35,6 +37,8 @@ pub struct BridgeStatus {
     pub endpoint: String,
     /// 最近一次启动监听失败的原因(例如另一个 KiteTerm 正在使用端点)
     pub error: Option<String>,
+    /// 读屏许可策略
+    pub screen_policy: screen::ScreenPolicy,
 }
 
 struct Running {
@@ -124,6 +128,7 @@ impl BridgeService {
             blocked: blocked(&self.db),
             endpoint: self.endpoint().map(|p| p.display().to_string()).unwrap_or_default(),
             error: self.error.lock().unwrap().clone(),
+            screen_policy: screen::policy(&self.db),
         }
     }
 }

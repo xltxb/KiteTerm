@@ -9,6 +9,7 @@ pub const M_PAIR_WAIT: &str = "pair.wait";
 pub const M_PING: &str = "ping";
 pub const M_HOSTS_LIST: &str = "hosts.list";
 pub const M_SESSIONS_LIST: &str = "sessions.list";
+pub const M_SCREEN_READ: &str = "screen.read";
 
 /// 错误种类(稳定字符串,CLI 与 MCP 层按它分支)
 pub mod kind {
@@ -21,6 +22,14 @@ pub mod kind {
     pub const METHOD_NOT_FOUND: &str = "METHOD_NOT_FOUND";
     /// 管理平台关闭了 `cliBridge`(或 `ai`)开关
     pub const BRIDGE_DISABLED: &str = "BRIDGE_DISABLED";
+    /// 找不到会话,或按主机找时该主机没有已连接的会话
+    pub const SESSION_NOT_FOUND: &str = "SESSION_NOT_FOUND";
+    /// 按主机找到多个已连接会话;候选 id 在 `data.candidates`
+    pub const SESSION_AMBIGUOUS: &str = "SESSION_AMBIGUOUS";
+    /// 桌面端窗口没有及时回传屏幕
+    pub const SCREEN_UNAVAILABLE: &str = "SCREEN_UNAVAILABLE";
+    /// 用户拒绝或没有确认读屏
+    pub const SCREEN_DENIED: &str = "SCREEN_DENIED";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -41,6 +50,9 @@ impl Request {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ErrorData {
     pub kind: String,
+    /// SESSION_AMBIGUOUS 时列出候选会话 id
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -57,7 +69,11 @@ impl RpcError {
             kind::METHOD_NOT_FOUND => -32601,
             _ => -32000,
         };
-        Self { code, message: message.into(), data: ErrorData { kind: kind.into() } }
+        Self { code, message: message.into(), data: ErrorData { kind: kind.into(), candidates: Vec::new() } }
+    }
+    pub fn with_candidates(mut self, c: Vec<String>) -> Self {
+        self.data.candidates = c;
+        self
     }
     pub fn kind(&self) -> &str {
         &self.data.kind
@@ -184,4 +200,38 @@ pub struct SessionView {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionsListResult {
     pub sessions: Vec<SessionView>,
+}
+
+/// `screen.read` 的参数
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenReadParams {
+    /// 会话 id,或主机名 / 主机 id(该主机恰好一个已连接会话时)
+    pub session: String,
+    /// 额外的回滚行数,0–2000,默认 0
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrollback: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub struct ScreenCursor {
+    /// 相对可见区顶端的行号(从 0 起)
+    pub row: u16,
+    pub col: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenReadResult {
+    pub session: String,
+    pub host: String,
+    pub cols: u16,
+    pub rows: u16,
+    /// 是否处于全屏程序(vim / less / top)的备用缓冲
+    pub alternate: bool,
+    pub cursor: ScreenCursor,
+    /// 回滚(若请求)+ 可见区,已去尾随空白;可见区是最后 `rows` 行
+    pub lines: Vec<String>,
+    /// 被脱敏的行数
+    pub redacted: u32,
 }
