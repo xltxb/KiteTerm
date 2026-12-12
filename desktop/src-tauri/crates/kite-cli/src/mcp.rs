@@ -558,6 +558,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn 新协议探测_server_discover_回方法不存在_客户端据此回落到_initialize() {
+        // Claude Code / Codex / OpenCode 都会先发它;id 可能是字符串,必须原样带回
+        let mut h = H::start(unpaired());
+        let r = h
+            .call(json!("server-discover-probe-1"), "server/discover", json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}))
+            .await;
+        assert_eq!(r["error"]["code"], -32601);
+        assert!(r.get("result").is_none());
+        let r = h.call(json!(0), "server/discover", json!({})).await;
+        assert_eq!(r["error"]["code"], -32601);
+        let r = h.call(json!(1), "initialize", json!({"protocolVersion": "2025-11-25", "capabilities": {}})).await;
+        assert_eq!(r["result"]["protocolVersion"], "2025-11-25");
+    }
+
+    #[tokio::test]
     async fn 坏行回解析错误后继续服务() {
         let mut h = H::start(unpaired());
         h.send_raw("{不是 json").await;

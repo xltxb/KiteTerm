@@ -368,31 +368,52 @@ command.run(session, command)
   **MCP 配置一律推荐写绝对路径**,不依赖 PATH(GUI 启动的工具常拿不到 shell 的 PATH)。
 - CLI 与桌面端版本:握手带 `protocol` 版本号;CLI 随 App 一起升级,正常不会错配。
 
-### 各工具配置示例(全部**待核实**,实现前对照各自最新文档)
+### 各工具配置示例(2026-12-12 核实)
 
-Claude Code(命令行添加,或项目根 `.mcp.json`):
+核实方式:在容器里装了 Claude Code 2.1.346、Codex 0.177.3、OpenCode(`opencode-ai` 1.19.6),
+用各自的 `mcp add` 写入配置;Claude Code 与 OpenCode 的 `mcp list` 都能启动 `kite mcp` 并显示已连接;
+另用官方 MCP TypeScript SDK 客户端走通 initialize / tools/list / tools/call / ping。超时与协议细节来自三者源码、
+CHANGELOG 与对假服务端的抓包。**尚未**在有模型的真实会话里完成一次只读执行与一次审批执行(需要 API key 与桌面端)。
+
+**超时要调大**:三家都**不会**因进度通知延长超时,而需批准的命令最长等 600 秒(`timeoutSec`)。超时后客户端会发
+`notifications/cancelled`,`kite mcp` 随即断开那次调用,桌面端关闭审批弹窗,不会有命令在背后执行。
+
+Claude Code(`-s local|user|project`,默认 local;project 写入项目根 `.mcp.json`,需信任该目录并批准后才连接):
 ```bash
 claude mcp add kiteterm -- /Applications/KiteTerm.app/Contents/MacOS/kite mcp
 ```
 ```json
-{ "mcpServers": { "kiteterm": { "command": "/Applications/KiteTerm.app/Contents/MacOS/kite", "args": ["mcp"] } } }
+{ "mcpServers": { "kiteterm": { "type": "stdio", "command": "/Applications/KiteTerm.app/Contents/MacOS/kite", "args": ["mcp"], "timeout": 600000 } } }
 ```
+- 工具调用超时:每个服务端的 `"timeout"`(毫秒),或环境变量 `MCP_TOOL_TIMEOUT`(毫秒)。默认值没有确认(实测 75 秒的调用能成功;
+  托管环境可能另设为 60 秒)。
 
-Codex(`~/.codex/config.toml`):
+Codex(`~/.codex/config.toml`,也可 `codex mcp add kiteterm -- <路径> mcp`):
 ```toml
 [mcp_servers.kiteterm]
 command = "/Applications/KiteTerm.app/Contents/MacOS/kite"
 args = ["mcp"]
+tool_timeout_sec = 600
 ```
+- 默认工具超时 300 秒、启动超时 30 秒。`codex exec`(非交互)里没有 `readOnlyHint` 的工具会被 Codex 自己拒绝,
+  `run_command` 在交互模式下使用。
 
-OpenCode(`opencode.json`):
-```json
+OpenCode(项目 `opencode.json`;`opencode mcp add kiteterm -- <路径> mcp` 会写成当前版本的格式):
+```jsonc
+// 当前格式(v2)
+{ "mcp": { "servers": { "kiteterm": { "type": "local", "command": ["/Applications/KiteTerm.app/Contents/MacOS/kite", "mcp"] } } } }
+// 旧格式(v1,仍被接受并自动转换)
 { "mcp": { "kiteterm": { "type": "local", "command": ["/Applications/KiteTerm.app/Contents/MacOS/kite", "mcp"], "enabled": true } } }
 ```
+- v2 默认执行超时 12 小时,不用改。v1 默认 60 秒但会因进度通知延长,`kite mcp` 等待期间每 15 秒发一次进度;
+  v1 里**不要**写数字 `timeout`,它会同时卡住启动、列工具和执行。
 
-Windows 下把路径换成 `C:\\Program Files\\KiteTerm\\kite.exe`(实际安装路径待核实)。多 profile 时追加
-`"args": ["mcp", "--profile", "codex"]`。各工具调用 MCP 工具的超时上限不同(待核实),`run_command`
-等审批可能超过它 —— 若实测有问题,改为「立即返回 `pending` + 审批 id,再用 `await_approval` 轮询」。
+Windows 下把路径换成安装目录里的 `kite.exe`(实际落点随 #85 打包核实)。多个工具分别配对时追加
+`--profile`(如 `"args": ["mcp", "--profile", "codex"]`),先用 `kite pair --name Codex --profile codex` 配对。
+
+**新协议探测**:三家连接时都会先发 2026-07-28 版的 `server/discover`。`kite mcp` 对未知方法回 `-32601`(id 原样带回),
+客户端据此立即回落到 `initialize`,不会白等。`initialize` 支持 2025-11-25 / 2025-06-18 / 2025-03-26 / 2024-11-05。
+原先设想的「立即返回 pending + `await_approval` 轮询」暂不需要:调大客户端超时即可。
 
 ## 九、测试策略
 

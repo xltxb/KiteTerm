@@ -145,7 +145,7 @@ desktop/                    ── 客户端(macOS / Windows 桌面端)
   闸门:连续失败 2 次或满 12 步交回给你;自动执行的步骤 30 秒超时,批准的步骤不限时,在终端按 Ctrl-C 可中断。
   目前仅支持 SSH 会话,且远端登录 shell 需为 bash、zsh、sh 等 POSIX 系(起任务前会检查) ✅
 - **外部工具(本地 CLI / MCP)**(设计见 `docs/design/2026-12-11-local-cli-mcp-design.md`,分 8 步落地,
-  当前完成第 5 步:传输、配对与令牌;查看主机与会话;读屏;执行命令与审批):
+  当前完成第 6 步:传输、配对与令牌;查看主机与会话;读屏;执行命令与审批;MCP 服务端):
   - 「设置 → 外部工具」里的**总开关默认关**,打开后才监听本机接口;关闭即停止监听并断开所有连接。
   - 端点只对本机当前用户开放:macOS 为应用数据目录下 `bridge/kite.sock`(目录 0700、socket 0600,接入时再核对对端 uid);
     Windows 为命名管道,只授权当前用户、拒绝远程客户端,并防止同名管道被抢先创建。
@@ -183,6 +183,13 @@ desktop/                    ── 客户端(macOS / Windows 桌面端)
     - 每个会话第一次执行时检查远端 shell,fish / nu 等不支持哨兵的 shell 返回 `SHELL_UNSUPPORTED`。
     - 命令行断开时关闭对应的审批窗口,或放弃等待正在执行的命令,会话转入残留状态(还在跑的命令结束前不会再往里注入)。
       放弃等待时终端上出现「外部工具的命令可能仍在运行 · 终端已空闲」:是否空闲只能由你确认,外部工具不能解除。
+  - `kite mcp [--profile 配置名]` 是 stdio MCP 服务端,供 Claude Code / Codex / OpenCode 等启动,提供 4 个工具:
+    `list_hosts`、`list_sessions`、`read_screen`、`run_command`,规则与上面的命令行完全一致(同样的读屏许可、只读判定与审批)。
+    - 先在终端用 `kite pair` 配对;没配对时工具返回 `UNPAIRED` 并提示怎么配对。
+    - 每次调用单独连桌面端;客户端取消调用或退出时随即断开,桌面端关闭审批弹窗、不再执行。
+    - 三家客户端都不会因进度通知延长超时,需批准的命令最长等 600 秒,**请把客户端的工具超时调到 600 秒以上**:
+      Claude Code 在服务端配置里加 `"timeout": 600000`(或设 `MCP_TOOL_TIMEOUT=600000`),Codex 加 `tool_timeout_sec = 600`,
+      OpenCode 当前版本默认 12 小时不用改。各家的完整配置写法见设计文档第八节。
   - 受管理平台开关 `cli_bridge`(与 `ai` 取与)约束:关闭后每个请求都返回 `BRIDGE_DISABLED` 并断开,
     桌面端在下一次拉取开关(≤60 秒)时停止监听,重新开放后自动恢复。
 
@@ -242,7 +249,7 @@ desktop/                    ── 客户端(macOS / Windows 桌面端)
 Rust 单测:`cargo test --manifest-path desktop/src-tauri/Cargo.toml --lib`(含 ZMODEM、端口转发、
 AI 分步执行哨兵与只读判定等;Linux 上需先装 GTK/WebKit 开发库)。
 本机接口的协议与 `kite` 命令行是同一 workspace 里的两个 crate,一起跑用 `--workspace`;
-端到端用例(真实 `kite pair` / `status` / `hosts` / `sessions` / `screen` / `run` 连桌面端的桥)在 `--lib` 里。
+端到端用例(真实 `kite pair` / `status` / `hosts` / `sessions` / `screen` / `run` / `mcp` 连桌面端的桥)在 `--lib` 里。
 AI 分步执行另有端到端用例(`ssh::agent_e2e`):进程内测试 SSH 服务端在伪终端里起真的 `/bin/sh`,
 验证注入 → 哨兵 → 退出码、注入前清掉半行输入、自动步骤超时转残留与迟到哨兵放行、Ctrl-C 中断与解除、
 停止后确认空闲,以及外部工具经桥接接口执行与断开时放弃等待;需要类 Unix 系统(用到 `/bin/sh` 与 `mkfifo`)。
