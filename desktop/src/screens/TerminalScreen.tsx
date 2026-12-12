@@ -30,6 +30,7 @@ import { useAiFeature } from "@/stores/features";
 import { getTerminalContext, useSessionStore } from "@/stores/session";
 import { useUiStore } from "@/stores/ui";
 import { useBridgeReadStore } from "@/stores/bridgeRead";
+import { KeyBar } from "@/mobile/KeyBar";
 
 /** 标签上的连接状态点 */
 function stateDot(state: string): string {
@@ -42,6 +43,7 @@ export function TerminalScreen() {
   const { sessions, activeId, setActive, close, toggleRecording, openLocal, duplicate, mirror, toggleMirror } =
     useSessionStore();
   const { rightPanelOpen, toggleRightPanel, go } = useUiStore();
+  const compact = useUiStore((s) => s.widthTier === "compact");
   const [searchOpen, setSearchOpen] = useState(false);
   const [cmdBarOpen, setCmdBarOpen] = useState(false);
   const [, forceTick] = useState(0);
@@ -261,6 +263,7 @@ export function TerminalScreen() {
         {rightPanelOpen && <RightDock />}
       </div>
 
+      {compact && active && <KeyBar sessionId={active.id} />}
       <div className="statusbar">
         {active ? (
           <>

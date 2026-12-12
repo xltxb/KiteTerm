@@ -33,7 +33,7 @@ export function SettingsScreen() {
   const aiOn = useFeaturesStore((s) => s.features.ai);
 
   const stepFont = (delta: number) =>
-    setSettings({ terminalFontSize: Math.max(11, Math.min(18, settings.terminalFontSize + delta)) });
+    setSettings({ terminalFontSize: Math.max(8, Math.min(24, settings.terminalFontSize + delta)) });
 
   return (
     <div className="screen vscroll">

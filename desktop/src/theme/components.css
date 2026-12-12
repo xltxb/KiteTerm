@@ -1196,7 +1196,7 @@
 /* ============================================================
    手机宽度(compact,<768px)#108:侧栏换底部 Tab,屏幕内边距收窄
    ============================================================ */
-.app-shell[data-compact="true"] { flex-direction: column; height: 100dvh; }
+.app-shell[data-compact="true"] { flex-direction: column; height: var(--app-h, 100dvh); }
 .bottom-tabs {
   flex: none;
   display: flex;
@@ -1250,3 +1250,34 @@
 .app-shell[data-compact="true"] .tab { white-space: nowrap; max-width: 46vw; padding: 8px 10px; }
 .app-shell[data-compact="true"] .tab > span { overflow: hidden; text-overflow: ellipsis; }
 .app-shell[data-compact="true"] .statusbar { white-space: nowrap; overflow: hidden; gap: 10px; padding-left: 12px; padding-right: 12px; }
+/* 移动端终端按键栏 #109 */
+.key-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface-card);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.key-bar-keys { flex: 1; min-width: 0; display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; }
+.key-bar-keys::-webkit-scrollbar { display: none; }
+.key-btn {
+  flex: none;
+  min-width: 40px;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--surface-sunken);
+  color: var(--text-strong);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+.key-btn[data-mod="once"] { color: var(--accent-text); border-color: var(--accent); background: var(--accent-subtle); }
+.key-btn[data-mod="locked"] { color: var(--surface-page); border-color: var(--accent); background: var(--accent); }
+.key-page { min-width: 44px; }

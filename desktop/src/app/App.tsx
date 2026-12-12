@@ -118,6 +118,20 @@ export function App() {
     };
   }, [applyWidth]);
 
+  // 手机上软键盘弹出时 visual viewport 变矮、layout viewport 不变:按可见高度定外壳高度,
+  // 终端随之 fit,不被键盘盖住 (#109)
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!compact || !vv) return;
+    const apply = () => document.documentElement.style.setProperty("--app-h", `${Math.round(vv.height)}px`);
+    apply();
+    vv.addEventListener("resize", apply);
+    return () => {
+      vv.removeEventListener("resize", apply);
+      document.documentElement.style.removeProperty("--app-h");
+    };
+  }, [compact]);
+
   // 外部工具的 list_sessions 要标出「用户当前看着的标签」
   const activeSessionId = useSessionStore((s) => s.activeId);
   useEffect(() => {
