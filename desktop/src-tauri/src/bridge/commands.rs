@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
+#[cfg(desktop)]
+use tauri::Manager;
 
 use super::activity::{self, Activity};
 use super::screen::{self, ConsentPrompt, ScreenPolicy, ScreenRequest, Snapshot};
@@ -53,6 +55,8 @@ impl Ui for TauriUi {
     fn approval_request(&self, p: &ApprovalPrompt) {
         let _ = self.0.emit(EV_APPROVAL_REQUEST, p);
         // 用户的注意力多半在另一个终端里:窗口在后台时请求注意(不做通知里直接批准 —— 看不到完整命令)
+        // 移动端没有「请求注意」(本机桥本就只在桌面运行)
+        #[cfg(desktop)]
         if let Some(w) = self.0.webview_windows().values().next() {
             let _ = w.request_user_attention(Some(tauri::UserAttentionType::Critical));
         }

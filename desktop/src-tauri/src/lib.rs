@@ -1,4 +1,8 @@
 pub mod account;
+#[cfg(desktop)]
+mod acme;
+#[cfg(mobile)]
+#[path = "mobile/acme.rs"]
 mod acme;
 mod agent;
 pub mod ai;
@@ -10,6 +14,10 @@ pub mod error;
 pub mod features;
 mod forward;
 mod zmodem;
+#[cfg(desktop)]
+mod local;
+#[cfg(mobile)]
+#[path = "mobile/local.rs"]
 mod local;
 pub mod models;
 mod monitor;

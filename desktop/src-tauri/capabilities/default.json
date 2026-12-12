@@ -1,8 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "KiteTerm main window capabilities",
-  "windows": ["main"],
+  "description": "KiteTerm 桌面主窗口能力",
+  "windows": [
+    "main"
+  ],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
@@ -12,5 +14,10 @@
     "dialog:allow-confirm",
     "dialog:allow-message",
     "dialog:allow-open"
+  ],
+  "platforms": [
+    "linux",
+    "macOS",
+    "windows"
   ]
 }

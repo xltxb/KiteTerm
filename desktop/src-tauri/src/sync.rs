@@ -19,7 +19,9 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::XChaCha20Poly1305;
 use s3::creds::Credentials;
 use s3::{Bucket, Region};
-use crate::sync_store::{ObjectStore, PutCond, S3Store, StoreError};
+use crate::sync_store::{ObjectStore, PutCond, StoreError};
+#[cfg(not(mobile))]
+use crate::sync_store::S3Store;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
