@@ -525,10 +525,20 @@ pub fn features_get(state: State<AppState>) -> Result<crate::features::Features>
     Ok(crate::features::cached(&state.db))
 }
 
-/// 向平台拉一次并刷新缓存;平台不可达时沿用缓存
+/// 向平台拉一次并刷新缓存;平台不可达时沿用缓存。
+/// 刷新后按 `cliBridge` / `ai` 对齐本机接口的监听状态(关闭时停止监听并断开连接)。
 #[tauri::command]
-pub async fn features_refresh(state: State<'_, AppState>) -> Result<crate::features::Features> {
-    crate::features::refresh(&state.db).await
+pub async fn features_refresh(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    bridge: State<'_, std::sync::Arc<crate::bridge::BridgeService>>,
+) -> Result<crate::features::Features> {
+    let f = crate::features::refresh(&state.db).await?;
+    let before = bridge.status().await;
+    if bridge.apply().await != before {
+        let _ = app.emit(crate::bridge::commands::EV_CLIENTS_CHANGED, ());
+    }
+    Ok(f)
 }
 
 #[tauri::command]

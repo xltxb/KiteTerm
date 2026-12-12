@@ -66,6 +66,12 @@ pub fn bridge_revoke_all(svc: Svc<'_>) -> Result<()> {
     svc.bridge().revoke_all()
 }
 
+/// 前端切换标签时上报当前活动会话(`list_sessions` 的 `active`)
+#[tauri::command]
+pub fn bridge_set_active_session(svc: Svc<'_>, id: Option<String>) {
+    svc.bridge().set_active(id);
+}
+
 #[tauri::command]
 pub fn bridge_pair_respond(svc: Svc<'_>, id: String, approve: bool) -> bool {
     svc.bridge().respond_pair(&id, approve)

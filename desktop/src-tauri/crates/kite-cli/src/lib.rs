@@ -1,4 +1,4 @@
-//! `kite` 命令行。本步(#79)只有 `pair` 与 `status`;业务子命令在后续步骤加入。
+//! `kite` 命令行:`pair`、`status`、`hosts`、`sessions`;读屏与执行命令在后续步骤加入。
 
 pub mod client;
 pub mod store;
@@ -42,6 +42,8 @@ impl Ctx {
 pub enum Command {
     Pair { name: String, profile: String },
     Status { profile: String },
+    Hosts { query: Option<String>, json: bool, profile: String },
+    Sessions { json: bool, profile: String },
     Help,
     Version,
 }
@@ -49,22 +51,38 @@ pub enum Command {
 /// 解析参数;出错返回给用户看的说明
 pub fn parse(args: &[String]) -> Result<Command, String> {
     let Some(cmd) = args.first() else { return Ok(Command::Help) };
-    let allowed: &[&str] = match cmd.as_str() {
+    // (带值的参数, 开关参数, 最多几个位置参数)
+    let (valued, flags, max_pos): (&[&str], &[&str], usize) = match cmd.as_str() {
         "help" | "-h" | "--help" => return Ok(Command::Help),
         "--version" | "-V" | "version" => return Ok(Command::Version),
-        "pair" => &["--name", "--profile"],
-        "status" => &["--profile"],
+        "pair" => (&["--name", "--profile"], &[], 0),
+        "status" => (&["--profile"], &[], 0),
+        "hosts" => (&["--profile"], &["--json"], 1),
+        "sessions" => (&["--profile"], &["--json"], 0),
         other => return Err(format!("未知命令 {other}")),
     };
     let mut name = DEFAULT_NAME.to_string();
     let mut profile = DEFAULT_PROFILE.to_string();
+    let mut json = false;
+    let mut pos: Vec<String> = Vec::new();
     let mut it = args[1..].iter();
     while let Some(arg) = it.next() {
+        if !arg.starts_with('-') {
+            if pos.len() == max_pos {
+                return Err(format!("{cmd} 不接受多余的参数 {arg}"));
+            }
+            pos.push(arg.clone());
+            continue;
+        }
         let (flag, inline) = match arg.split_once('=') {
             Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
             _ => (arg.as_str(), None),
         };
-        if !allowed.contains(&flag) {
+        if flags.contains(&flag) && inline.is_none() {
+            json = true;
+            continue;
+        }
+        if !valued.contains(&flag) {
             return Err(format!("{cmd} 不支持参数 {arg}"));
         }
         let value = match inline {
@@ -84,6 +102,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     }
     Ok(match cmd.as_str() {
         "pair" => Command::Pair { name, profile },
+        "hosts" => Command::Hosts { query: pos.pop(), json, profile },
+        "sessions" => Command::Sessions { json, profile },
         _ => Command::Status { profile },
     })
 }
@@ -91,6 +111,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
 pub const USAGE: &str = "用法:
   kite pair [--name 名称] [--profile 配置名]   与 KiteTerm 配对(需在桌面端确认)
   kite status [--profile 配置名]               检查与 KiteTerm 的连接
+  kite hosts [查询] [--json]                   列出已保存的主机(按名称/地址/用户/分组/标签过滤)
+  kite sessions [--json]                       列出 KiteTerm 中已打开的 SSH 会话
   kite --version
 
 不同工具可用不同的 --profile 分别配对(默认 default),在 KiteTerm「设置 → 外部工具」里可单独撤销。";
@@ -115,6 +137,8 @@ pub async fn run(args: &[String], ctx: &Ctx, out: &mut (dyn Write + Send), err: 
         }
         Command::Pair { name, profile } => pair(ctx, &name, &profile, out, err).await,
         Command::Status { profile } => status(ctx, &profile, out, err).await,
+        Command::Hosts { query, json, profile } => hosts(ctx, &profile, query, json, out, err).await,
+        Command::Sessions { json, profile } => sessions(ctx, &profile, json, out, err).await,
     }
 }
 
@@ -155,6 +179,7 @@ fn call_failed(err: &mut (dyn Write + Send), e: CallError) -> i32 {
                 kind::PAIR_TIMEOUT => ("没有在 KiteTerm 中确认,配对已取消。".to_string(), exit::PAIR_FAILED),
                 kind::PAIR_BUSY => (e.message.clone(), exit::PAIR_FAILED),
                 kind::UNAUTHORIZED => ("令牌无效或已被撤销,请重新运行 kite pair。".to_string(), exit::UNPAIRED),
+                kind::BRIDGE_DISABLED => ("管理员已关闭 KiteTerm 的外部工具访问。".to_string(), exit::UNAVAILABLE),
                 _ => (e.message.clone(), exit::OTHER),
             };
             let _ = writeln!(err, "kite: {msg}");
@@ -194,32 +219,127 @@ async fn pair(ctx: &Ctx, name: &str, profile: &str, out: &mut (dyn Write + Send)
     exit::OK
 }
 
-async fn status(ctx: &Ctx, profile: &str, out: &mut (dyn Write + Send), err: &mut (dyn Write + Send)) -> i32 {
+/// 读令牌 → 连接 → 握手;失败时已打印提示,返回退出码
+async fn connect_authed(
+    ctx: &Ctx,
+    profile: &str,
+    err: &mut (dyn Write + Send),
+) -> Result<(Client, kite_bridge_proto::msg::HelloResult), i32> {
     use kite_bridge_proto::msg::{HelloParams, HelloResult, M_HELLO};
     let token = match ctx.store.get(profile) {
         Ok(Some(t)) => t,
         Ok(None) => {
             let _ = writeln!(err, "kite: 尚未配对,请先运行 kite pair{}", profile_flag(profile));
-            return exit::UNPAIRED;
+            return Err(exit::UNPAIRED);
         }
         Err(e) => {
             let _ = writeln!(err, "kite: 读取令牌失败:{e}");
-            return exit::OTHER;
+            return Err(exit::OTHER);
         }
     };
     let mut c = match Client::connect(&ctx.endpoint).await {
         Ok(c) => c,
-        Err(e) => return unavailable(ctx, err, &e),
+        Err(e) => return Err(unavailable(ctx, err, &e)),
     };
     let params = HelloParams { token, cli_version: VERSION.into(), protocol: kite_bridge_proto::PROTOCOL };
     match c.call(M_HELLO, json(&params)).await.map(from::<HelloResult>) {
-        Ok(Ok(h)) => {
+        Ok(Ok(h)) => Ok((c, h)),
+        Ok(Err(e)) => Err(call_failed(err, CallError::Io(e))),
+        Err(e) => Err(call_failed(err, e)),
+    }
+}
+
+/// 握手后调一个方法并解析结果
+async fn call_authed<T: serde::de::DeserializeOwned>(
+    ctx: &Ctx,
+    profile: &str,
+    method: &str,
+    params: serde_json::Value,
+    err: &mut (dyn Write + Send),
+) -> Result<T, i32> {
+    let (mut c, _) = connect_authed(ctx, profile, err).await?;
+    match c.call(method, params).await.map(from::<T>) {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(call_failed(err, CallError::Io(e))),
+        Err(e) => Err(call_failed(err, e)),
+    }
+}
+
+async fn status(ctx: &Ctx, profile: &str, out: &mut (dyn Write + Send), err: &mut (dyn Write + Send)) -> i32 {
+    match connect_authed(ctx, profile, err).await {
+        Ok((_, h)) => {
             let _ = writeln!(out, "已连接 KiteTerm {}(客户端「{}」)", h.desktop_version, h.client_name);
             exit::OK
         }
-        Ok(Err(e)) => call_failed(err, CallError::Io(e)),
-        Err(e) => call_failed(err, e),
+        Err(code) => code,
     }
+}
+
+fn print_json<T: serde::Serialize>(out: &mut (dyn Write + Send), v: &T) -> i32 {
+    match serde_json::to_string_pretty(v) {
+        Ok(s) => {
+            let _ = writeln!(out, "{s}");
+            exit::OK
+        }
+        Err(_) => exit::OTHER,
+    }
+}
+
+async fn hosts(
+    ctx: &Ctx,
+    profile: &str,
+    query: Option<String>,
+    as_json: bool,
+    out: &mut (dyn Write + Send),
+    err: &mut (dyn Write + Send),
+) -> i32 {
+    use kite_bridge_proto::msg::{HostsListParams, HostsListResult, M_HOSTS_LIST};
+    let has_query = query.as_deref().is_some_and(|q| !q.trim().is_empty());
+    let r: HostsListResult = match call_authed(ctx, profile, M_HOSTS_LIST, json(&HostsListParams { query }), err).await {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    if as_json {
+        return print_json(out, &r);
+    }
+    if r.hosts.is_empty() {
+        let msg = if has_query { "没有匹配的主机。" } else { "KiteTerm 里还没有保存任何主机。" };
+        let _ = writeln!(out, "{msg}");
+        return exit::OK;
+    }
+    let _ = writeln!(out, "名称\t地址\t分组\t认证\t已连接会话");
+    for h in &r.hosts {
+        let auth = if h.auth == "key" { "密钥" } else { "密码" };
+        let sessions = if h.sessions.is_empty() { "-".to_string() } else { h.sessions.join(",") };
+        let group = if h.group.is_empty() { "-" } else { &h.group };
+        let _ = writeln!(out, "{}\t{}@{}:{}\t{}\t{}\t{}", h.name, h.user, h.addr, h.port, group, auth, sessions);
+    }
+    exit::OK
+}
+
+async fn sessions(ctx: &Ctx, profile: &str, as_json: bool, out: &mut (dyn Write + Send), err: &mut (dyn Write + Send)) -> i32 {
+    use kite_bridge_proto::msg::{SessionsListResult, M_SESSIONS_LIST};
+    let r: SessionsListResult = match call_authed(ctx, profile, M_SESSIONS_LIST, serde_json::json!({}), err).await {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    if as_json {
+        return print_json(out, &r);
+    }
+    if r.sessions.is_empty() {
+        let _ = writeln!(out, "没有已连接的 SSH 会话。外部工具只能使用 KiteTerm 中已打开的会话,请先在 KiteTerm 里连接主机。");
+        return exit::OK;
+    }
+    let _ = writeln!(out, "会话\t主机\t地址\t状态\t尺寸");
+    for s in &r.sessions {
+        let mark = if s.active { "(当前标签)" } else { "" };
+        let _ = writeln!(
+            out,
+            "{}\t{}\t{}@{}\t{}\t{}x{}{}",
+            s.id, s.host_name, s.user, s.addr, s.state, s.cols, s.rows, mark
+        );
+    }
+    exit::OK
 }
 
 fn json<T: serde::Serialize>(v: &T) -> serde_json::Value {
@@ -272,6 +392,27 @@ mod tests {
         assert!(parse(&a(&["status", "--name", "x"])).is_err(), "status 不接受 --name");
         assert!(parse(&a(&["pair", "--profile", ""])).is_err(), "配置名不能为空");
         assert!(parse(&a(&["pair", "--profile", "a/b"])).is_err(), "配置名只允许字母数字 - _");
+    }
+
+    #[test]
+    fn 解析_hosts_与_sessions() {
+        let d = DEFAULT_PROFILE.to_string();
+        assert_eq!(parse(&a(&["hosts"])), Ok(Command::Hosts { query: None, json: false, profile: d.clone() }));
+        assert_eq!(
+            parse(&a(&["hosts", "web", "--json", "--profile", "claude"])),
+            Ok(Command::Hosts { query: Some("web".into()), json: true, profile: "claude".into() })
+        );
+        assert_eq!(
+            parse(&a(&["hosts", "--json", "prod"])),
+            Ok(Command::Hosts { query: Some("prod".into()), json: true, profile: d.clone() })
+        );
+        assert_eq!(parse(&a(&["sessions"])), Ok(Command::Sessions { json: false, profile: d.clone() }));
+        assert_eq!(parse(&a(&["sessions", "--json"])), Ok(Command::Sessions { json: true, profile: d.clone() }));
+        assert!(parse(&a(&["hosts", "a", "b"])).is_err(), "只接受一个查询词");
+        assert!(parse(&a(&["sessions", "x"])).is_err(), "sessions 不接受位置参数");
+        assert!(parse(&a(&["hosts", "--json=1"])).is_err(), "--json 不带值");
+        assert!(parse(&a(&["pair", "--json"])).is_err());
+        assert!(parse(&a(&["pair", "x"])).is_err(), "pair 不接受位置参数");
     }
 
     #[tokio::test]

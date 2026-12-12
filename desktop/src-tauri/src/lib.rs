@@ -54,6 +54,7 @@ pub fn run() {
             let bridge = bridge::BridgeService::new(
                 db.clone(),
                 Arc::new(bridge::commands::TauriUi(app.handle().clone())),
+                sessions.clone(),
                 &app.package_info().version.to_string(),
                 None,
             );
@@ -103,6 +104,7 @@ pub fn run() {
             bridge::commands::bridge_revoke,
             bridge::commands::bridge_revoke_all,
             bridge::commands::bridge_pair_respond,
+            bridge::commands::bridge_set_active_session,
             commands::list_groups,
             commands::create_group,
             commands::rename_group,

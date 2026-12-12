@@ -1,6 +1,6 @@
 //! 本机桥:让 `kite` 命令行与 MCP 客户端访问桌面端(设计见 docs/design/2026-12-11-local-cli-mcp-design.md)。
 //!
-//! 本模块目前只有传输、配对与令牌(#79);业务方法在后续步骤加入。
+//! 目前有传输、配对与令牌(#79),以及列主机、列会话与平台开关 `cliBridge`(#80);读屏与执行命令在后续步骤加入。
 
 pub mod pairing;
 pub mod server;
@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::db::Db;
 use crate::error::Result;
-use server::{Bridge, Ui};
+use server::{Bridge, SessionSource, Ui};
 
 /// kv 里的本机总开关;缺省为关,用户在「设置 → 外部工具」里主动打开才监听
 pub const KV_ENABLED: &str = "bridge_enabled";
@@ -30,6 +30,8 @@ pub fn is_enabled(db: &Db) -> bool {
 pub struct BridgeStatus {
     pub enabled: bool,
     pub listening: bool,
+    /// 管理平台关闭了 `cliBridge` 或 `ai`:此时即使打开也不监听
+    pub blocked: bool,
     pub endpoint: String,
     /// 最近一次启动监听失败的原因(例如另一个 KiteTerm 正在使用端点)
     pub error: Option<String>,
@@ -51,8 +53,14 @@ pub struct BridgeService {
 }
 
 impl BridgeService {
-    pub fn new(db: Arc<Db>, ui: Arc<dyn Ui>, version: &str, endpoint: Option<PathBuf>) -> Arc<Self> {
-        let bridge = Bridge::new(db.clone(), ui, version);
+    pub fn new(
+        db: Arc<Db>,
+        ui: Arc<dyn Ui>,
+        sessions: Arc<dyn SessionSource>,
+        version: &str,
+        endpoint: Option<PathBuf>,
+    ) -> Arc<Self> {
+        let bridge = Bridge::new(db.clone(), ui, sessions, version);
         Arc::new(Self { db, bridge, endpoint, running: tokio::sync::Mutex::new(None), error: Mutex::new(None) })
     }
 
@@ -60,9 +68,10 @@ impl BridgeService {
         &self.bridge
     }
 
-    /// 按总开关对齐监听状态(启动时调用一次)
+    /// 按本机总开关与平台开关对齐监听状态(启动时、开关变化、平台开关刷新后调用)
     pub async fn apply(&self) -> BridgeStatus {
-        let want = is_enabled(&self.db);
+        let enabled = is_enabled(&self.db);
+        let want = enabled && !blocked(&self.db);
         let mut running = self.running.lock().await;
         if want && running.is_none() {
             match self.endpoint() {
@@ -87,7 +96,7 @@ impl BridgeService {
         }
         let listening = running.is_some();
         drop(running);
-        self.snapshot(want, listening)
+        self.snapshot(enabled, listening)
     }
 
     /// 关闭时正在进行的连接一起断开(serve 停止时取消全部连接)
@@ -112,10 +121,16 @@ impl BridgeService {
         BridgeStatus {
             enabled,
             listening,
+            blocked: blocked(&self.db),
             endpoint: self.endpoint().map(|p| p.display().to_string()).unwrap_or_default(),
             error: self.error.lock().unwrap().clone(),
         }
     }
+}
+
+/// 管理平台关闭了 `cliBridge` 或 `ai`
+fn blocked(db: &Db) -> bool {
+    !crate::features::cached(db).bridge_allowed()
 }
 
 fn bind_error(e: &std::io::Error) -> String {
@@ -138,9 +153,16 @@ mod tests {
         fn clients_changed(&self) {}
     }
 
+    struct NoSessions;
+    impl SessionSource for NoSessions {
+        fn sessions(&self) -> Vec<crate::models::SessionInfo> {
+            Vec::new()
+        }
+    }
+
     fn svc(sock: &std::path::Path) -> (Arc<BridgeService>, Arc<Db>) {
         let db = Arc::new(Db::open(temp_dir("bridge-svc")).unwrap());
-        (BridgeService::new(db.clone(), Arc::new(NoUi), "1", Some(sock.to_path_buf())), db)
+        (BridgeService::new(db.clone(), Arc::new(NoUi), Arc::new(NoSessions), "1", Some(sock.to_path_buf())), db)
     }
 
     #[tokio::test]
@@ -177,7 +199,7 @@ mod tests {
         s.set_enabled(true).await.unwrap();
         s.set_enabled(false).await.unwrap();
         db.kv_set(KV_ENABLED, "1").unwrap();
-        let s2 = BridgeService::new(db, Arc::new(NoUi), "1", Some(sock.clone()));
+        let s2 = BridgeService::new(db, Arc::new(NoUi), Arc::new(NoSessions), "1", Some(sock.clone()));
         assert!(s2.apply().await.listening);
     }
 
@@ -191,5 +213,32 @@ mod tests {
         assert!(st.enabled && !st.listening);
         assert!(st.error.is_some());
         assert!(sock.exists(), "不影响第一个实例");
+    }
+
+    fn set_flags(db: &Db, f: impl FnOnce(&mut crate::features::Features)) {
+        let mut x = crate::features::Features::unknown();
+        f(&mut x);
+        db.kv_set(crate::features::KV_CACHE, &serde_json::to_string(&x).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 平台关闭开关时停止监听_重新打开后恢复() {
+        let sock = temp_dir("bridge-svc-sock").join("kite.sock");
+        let (s, db) = svc(&sock);
+        assert!(s.set_enabled(true).await.unwrap().listening);
+        assert!(!s.status().await.blocked);
+
+        set_flags(&db, |f| f.cli_bridge = false);
+        let st = s.apply().await;
+        assert!(st.enabled && !st.listening && st.blocked, "{st:?}");
+        assert!(!sock.exists(), "停止监听并删除端点");
+        assert!(!s.set_enabled(true).await.unwrap().listening, "关闭期间用户打开也不监听");
+
+        set_flags(&db, |f| f.ai = false);
+        assert!(s.apply().await.blocked, "ai 关闭同样禁用");
+
+        set_flags(&db, |_| {});
+        let st = s.apply().await;
+        assert!(st.listening && !st.blocked, "{st:?}");
     }
 }

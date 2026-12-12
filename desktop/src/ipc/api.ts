@@ -141,6 +141,8 @@ export interface KiteIpc {
   bridgeRevokeAll(): Promise<void>;
   /** 回应配对弹窗;请求已超时/取消时返回 false */
   bridgePairRespond(id: string, approve: boolean): Promise<boolean>;
+  /** 上报当前活动标签,供外部工具的 list_sessions 标出 active */
+  bridgeSetActiveSession(id: string | null): Promise<void>;
   onBridgePairRequest(cb: (p: import("@/lib/bridgePair").PairPrompt) => void): Unsubscribe;
   onBridgePairClosed(cb: (id: string) => void): Unsubscribe;
   onBridgeClientsChanged(cb: () => void): Unsubscribe;

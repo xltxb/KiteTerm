@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use kite_bridge_proto::endpoint::{Io, Listener, Peer};
 use kite_bridge_proto::frame::{read_frame, write_frame, MAX_FRAME};
 use kite_bridge_proto::msg::{
-    self, kind, HelloParams, HelloResult, PairRequestParams, PairRequestResult, PairWaitResult, Request, Response, RpcError,
+    self, kind, HelloParams, HelloResult, HostView, HostsListParams, HostsListResult, PairRequestParams, PairRequestResult,
+    PairWaitResult, Request, Response, RpcError, SessionView, SessionsListResult,
 };
 use kite_bridge_proto::PROTOCOL;
 use serde::Serialize;
@@ -23,6 +24,9 @@ use super::pairing::{self, BeginError, PairGate};
 use super::store;
 use crate::db::Db;
 use crate::error::Result;
+use crate::models::SessionInfo;
+
+const DISABLED_MSG: &str = "管理员已关闭 KiteTerm 的外部工具访问";
 
 /// 连上后第一条消息的等待上限
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
@@ -47,9 +51,23 @@ pub trait Ui: Send + Sync + 'static {
     fn clients_changed(&self);
 }
 
+/// 会话来源(Tauri 里是 `ssh::SessionManager`;测试里是假的)
+pub trait SessionSource: Send + Sync + 'static {
+    fn sessions(&self) -> Vec<SessionInfo>;
+}
+
+impl SessionSource for crate::ssh::SessionManager {
+    fn sessions(&self) -> Vec<SessionInfo> {
+        self.list()
+    }
+}
+
 pub struct Bridge {
     db: Arc<Db>,
     ui: Arc<dyn Ui>,
+    sessions: Arc<dyn SessionSource>,
+    /// 前端上报的当前活动标签
+    active: Mutex<Option<String>>,
     version: String,
     pair_timeout: Duration,
     gate: Mutex<PairGate>,
@@ -59,14 +77,22 @@ pub struct Bridge {
 }
 
 impl Bridge {
-    pub fn new(db: Arc<Db>, ui: Arc<dyn Ui>, version: &str) -> Arc<Self> {
-        Self::with_timeout(db, ui, version, pairing::PAIR_TIMEOUT)
+    pub fn new(db: Arc<Db>, ui: Arc<dyn Ui>, sessions: Arc<dyn SessionSource>, version: &str) -> Arc<Self> {
+        Self::with_timeout(db, ui, sessions, version, pairing::PAIR_TIMEOUT)
     }
 
-    pub(crate) fn with_timeout(db: Arc<Db>, ui: Arc<dyn Ui>, version: &str, pair_timeout: Duration) -> Arc<Self> {
+    pub(crate) fn with_timeout(
+        db: Arc<Db>,
+        ui: Arc<dyn Ui>,
+        sessions: Arc<dyn SessionSource>,
+        version: &str,
+        pair_timeout: Duration,
+    ) -> Arc<Self> {
         Arc::new(Self {
             db,
             ui,
+            sessions,
+            active: Mutex::new(None),
             version: version.to_string(),
             pair_timeout,
             gate: Mutex::new(PairGate::default()),
@@ -100,6 +126,11 @@ impl Bridge {
         }
         self.ui.clients_changed();
         Ok(())
+    }
+
+    /// 前端切换标签时上报当前活动会话
+    pub fn set_active(&self, id: Option<String>) {
+        *self.active.lock().unwrap() = id;
     }
 
     pub fn is_online(&self, id: &str) -> bool {
@@ -162,6 +193,9 @@ impl Bridge {
                 _ => return,
             },
         };
+        if !self.allowed() {
+            return drop(reply_err(&mut w, first.id, kind::BRIDGE_DISABLED, DISABLED_MSG).await);
+        }
         match first.method.as_str() {
             msg::M_HELLO => self.session(first, r, w, tok).await,
             msg::M_PAIR_REQUEST => self.pair(first, r, w, peer, tok).await,
@@ -207,10 +241,11 @@ impl Bridge {
                         _ => break,
                     },
                 };
-                let (resp, close) = match req.method.as_str() {
-                    msg::M_PING => (Response::ok(req.id, serde_json::json!("pong")), false),
-                    msg::M_HELLO => (Response::err(req.id, RpcError::new(kind::BAD_REQUEST, "同一连接内不能再次握手")), true),
-                    m => (Response::err(req.id, RpcError::new(kind::METHOD_NOT_FOUND, format!("未知方法 {m}"))), false),
+                // 平台随时可能关掉开关:每个请求都查一次缓存
+                let (resp, close) = if !self.allowed() {
+                    (Response::err(req.id, RpcError::new(kind::BRIDGE_DISABLED, DISABLED_MSG)), true)
+                } else {
+                    self.dispatch(&req)
                 };
                 if write_frame(&mut w, &resp).await.is_err() || close {
                     break;
@@ -219,6 +254,92 @@ impl Bridge {
         }
         self.unregister(&client.id, n);
         self.ui.clients_changed();
+    }
+
+    /// 已握手连接上的业务请求;返回响应与是否随后断开
+    fn dispatch(&self, req: &Request) -> (Response, bool) {
+        let r = match req.method.as_str() {
+            msg::M_PING => Ok(serde_json::json!("pong")),
+            msg::M_HOSTS_LIST => self.list_hosts(req),
+            msg::M_SESSIONS_LIST => Ok(json(&self.list_sessions())),
+            msg::M_HELLO => {
+                return (Response::err(req.id, RpcError::new(kind::BAD_REQUEST, "同一连接内不能再次握手")), true);
+            }
+            m => Err(RpcError::new(kind::METHOD_NOT_FOUND, format!("未知方法 {m}"))),
+        };
+        match r {
+            Ok(v) => (Response::ok(req.id, v), false),
+            Err(e) => (Response::err(req.id, e), false),
+        }
+    }
+
+    fn allowed(&self) -> bool {
+        crate::features::cached(&self.db).bridge_allowed()
+    }
+
+    /// 只连接已打开的 SSH 会话:本地终端不对外
+    fn ssh_sessions(&self) -> Vec<SessionInfo> {
+        self.sessions.sessions().into_iter().filter(|s| s.kind != "local").collect()
+    }
+
+    fn list_hosts(&self, req: &Request) -> std::result::Result<serde_json::Value, RpcError> {
+        let p: HostsListParams = if req.params.is_null() { HostsListParams::default() } else { params(req)? };
+        let internal = |e: crate::error::AppError| RpcError::new("INTERNAL", e.to_string());
+        let groups: HashMap<String, String> =
+            self.db.list_groups().map_err(internal)?.into_iter().map(|g| (g.id, g.name)).collect();
+        let sessions = self.ssh_sessions();
+        let q = p.query.as_deref().map(|q| q.trim().to_lowercase()).filter(|q| !q.is_empty());
+        let hosts = self
+            .db
+            .list_hosts()
+            .map_err(internal)?
+            .into_iter()
+            .map(|h| HostView {
+                group: groups.get(&h.group_id).cloned().unwrap_or_default(),
+                auth: if h.key_id.is_some() { "key" } else { "password" }.into(),
+                sessions: sessions
+                    .iter()
+                    .filter(|s| s.host_id == h.id && s.state == "connected")
+                    .map(|s| s.id.clone())
+                    .collect(),
+                id: h.id,
+                name: h.name,
+                addr: h.addr,
+                port: h.port,
+                user: h.user,
+                tags: h.tags,
+            })
+            .filter(|h| match &q {
+                None => true,
+                Some(q) => [&h.name, &h.addr, &h.user, &h.group]
+                    .into_iter()
+                    .chain(h.tags.iter())
+                    .any(|f| f.to_lowercase().contains(q.as_str())),
+            })
+            .collect();
+        Ok(json(&HostsListResult { hosts }))
+    }
+
+    fn list_sessions(&self) -> SessionsListResult {
+        let active = self.active.lock().unwrap().clone();
+        let mut sessions: Vec<SessionView> = self
+            .ssh_sessions()
+            .into_iter()
+            .map(|s| SessionView {
+                active: active.as_deref() == Some(s.id.as_str()),
+                busy: None,
+                id: s.id,
+                host_id: s.host_id,
+                host_name: s.host_name,
+                user: s.user,
+                addr: s.addr,
+                state: s.state,
+                cols: s.cols,
+                rows: s.rows,
+            })
+            .collect();
+        sessions.sort_by(|a, b| (&a.host_name, &a.id).cmp(&(&b.host_name, &b.id)));
+        SessionsListResult { sessions }
     }
 
     /// 配对:登记待确认请求 → 弹窗 → 等 `pair.wait` → 等用户决定 / 到期 / 客户端离开
@@ -380,6 +501,7 @@ mod tests {
     use crate::test_support::temp_dir;
     use kite_bridge_proto::endpoint::{bind, connect};
     use kite_bridge_proto::msg::*;
+    use crate::models::SessionInfo;
     use kite_bridge_proto::PROTOCOL;
     use serde_json::{json, Value};
     use tokio::sync::mpsc;
@@ -403,8 +525,41 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct FakeSessions(Mutex<Vec<SessionInfo>>);
+    impl SessionSource for FakeSessions {
+        fn sessions(&self) -> Vec<SessionInfo> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+    impl FakeSessions {
+        fn set(&self, v: Vec<SessionInfo>) {
+            *self.0.lock().unwrap() = v;
+        }
+    }
+
+    fn sess(id: &str, host_id: &str, kind: &str, state: &str) -> SessionInfo {
+        SessionInfo {
+            id: id.into(),
+            host_id: host_id.into(),
+            host_name: format!("名-{host_id}"),
+            user: "deploy".into(),
+            addr: "10.0.1.5".into(),
+            port: 22,
+            state: state.into(),
+            latency_ms: Some(3),
+            cipher: "chacha20-poly1305".into(),
+            cols: 120,
+            rows: 32,
+            recording: false,
+            recording_since: None,
+            kind: kind.into(),
+        }
+    }
+
     struct Fx {
         bridge: Arc<Bridge>,
+        sessions: Arc<FakeSessions>,
         db: Arc<Db>,
         sock: std::path::PathBuf,
         ev: mpsc::UnboundedReceiver<Ev>,
@@ -415,12 +570,13 @@ mod tests {
             let dir = temp_dir("bridge-srv");
             let db = Arc::new(Db::open(dir.join("data")).unwrap());
             let (tx, ev) = mpsc::unbounded_channel();
-            let bridge = Bridge::with_timeout(db.clone(), Arc::new(TestUi(tx)), "9.9.9", timeout);
+            let sessions = Arc::new(FakeSessions::default());
+            let bridge = Bridge::with_timeout(db.clone(), Arc::new(TestUi(tx)), sessions.clone(), "9.9.9", timeout);
             let sock = dir.join("b").join("kite.sock");
             let l = bind(&sock).await.unwrap();
             let stop = CancellationToken::new();
             tokio::spawn(bridge.clone().serve(l, stop.clone()));
-            Fx { bridge, db, sock, ev, stop }
+            Fx { bridge, sessions, db, sock, ev, stop }
         }
         async fn client(&self) -> C {
             let io = connect(&self.sock).await.unwrap();
@@ -767,5 +923,233 @@ mod tests {
         assert_eq!(code, kite_cli::exit::PAIR_FAILED);
         assert!(err.contains("拒绝"), "{err}");
         assert_eq!(kite_cli::TokenStore::file(store).get("default").unwrap(), None);
+    }
+
+    // ---- #80:列主机、列会话、cliBridge 开关 ----
+
+    /// 配对并握手,返回可发业务请求的连接与令牌
+    async fn authed(fx: &mut Fx) -> (C, String) {
+        let (tok, _) = fx.pair("工具").await;
+        let mut c = fx.client().await;
+        c.hello(&tok).await.unwrap().into_result().unwrap();
+        (c, tok)
+    }
+
+    /// 两台主机:prod-web-1(分组「线上」,用密钥,标签 nginx)与 Backup-DB(默认分组,用密码)
+    fn seed_hosts(db: &Db) -> (crate::models::Host, crate::models::Host, String) {
+        use crate::models::HostInput;
+        let default_group = db.list_groups().unwrap()[0].name.clone();
+        let g = db.create_group("线上").unwrap();
+        let web = db
+            .save_host(HostInput {
+                id: None,
+                name: "prod-web-1".into(),
+                addr: Some("10.0.1.5".into()),
+                port: Some(2222),
+                user: Some("deploy".into()),
+                group_id: Some(g.id),
+                tags: Some(vec!["nginx".into()]),
+                key_id: Some("k_secret_key_id".into()),
+            })
+            .unwrap();
+        let bk = db
+            .save_host(HostInput {
+                id: None,
+                name: "Backup-DB".into(),
+                addr: Some("db.internal".into()),
+                port: Some(22),
+                user: Some("root".into()),
+                group_id: None,
+                tags: Some(vec!["db".into()]),
+                key_id: None,
+            })
+            .unwrap();
+        (web, bk, default_group)
+    }
+
+    /// 递归收集 JSON 里所有对象的键
+    fn keys(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => {
+                for (k, x) in m {
+                    out.push(k.to_lowercase());
+                    keys(x, out);
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| keys(x, out)),
+            _ => {}
+        }
+    }
+
+    fn assert_no_credentials(v: &Value) {
+        let mut ks = Vec::new();
+        keys(v, &mut ks);
+        for k in &ks {
+            for bad in ["key", "password", "passphrase", "secret", "token", "cipher"] {
+                assert!(!k.contains(bad), "输出里不该有字段 {k}:{v}");
+            }
+        }
+    }
+
+    fn set_flags(db: &Db, f: impl FnOnce(&mut crate::features::Features)) {
+        let mut x = crate::features::Features::unknown();
+        f(&mut x);
+        db.kv_set(crate::features::KV_CACHE, &serde_json::to_string(&x).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 列主机_不含凭据_带分组认证方式与已连接的_ssh_会话() {
+        let mut fx = Fx::new(T).await;
+        let (web, bk, default_group) = seed_hosts(&fx.db);
+        fx.sessions.set(vec![
+            sess("s1", &web.id, "ssh", "connected"),
+            sess("s2", &web.id, "ssh", "disconnected"),
+            sess("l1", &web.id, "local", "connected"),
+            sess("s3", &bk.id, "ssh", "connecting"),
+        ]);
+        let (mut c, _) = authed(&mut fx).await;
+        let v = c.call(M_HOSTS_LIST, json!({})).await.unwrap().into_result().unwrap();
+        assert_no_credentials(&v);
+        assert!(!v.to_string().contains("k_secret_key_id"), "不暴露用的是哪把钥匙:{v}");
+        let r: HostsListResult = serde_json::from_value(v).unwrap();
+        assert_eq!(r.hosts.len(), 2);
+        let w = r.hosts.iter().find(|h| h.id == web.id).unwrap();
+        assert_eq!(
+            (w.name.as_str(), w.addr.as_str(), w.port, w.user.as_str(), w.group.as_str(), w.auth.as_str()),
+            ("prod-web-1", "10.0.1.5", 2222, "deploy", "线上", "key")
+        );
+        assert_eq!(w.tags, vec!["nginx".to_string()]);
+        assert_eq!(w.sessions, vec!["s1".to_string()], "只列已连接的 SSH 会话,本地终端与断开的不算");
+        let b = r.hosts.iter().find(|h| h.id == bk.id).unwrap();
+        assert_eq!((b.auth.as_str(), b.group.as_str()), ("password", default_group.as_str()));
+        assert!(b.sessions.is_empty(), "连接中的不算已连接");
+    }
+
+    async fn host_ids(c: &mut C, q: &str) -> Vec<String> {
+        let v = c.call(M_HOSTS_LIST, json!({ "query": q })).await.unwrap().into_result().unwrap();
+        let r: HostsListResult = serde_json::from_value(v).unwrap();
+        let mut ids: Vec<String> = r.hosts.into_iter().map(|h| h.id).collect();
+        ids.sort();
+        ids
+    }
+
+    #[tokio::test]
+    async fn 列主机_按名称地址用户分组标签过滤_不区分大小写() {
+        let mut fx = Fx::new(T).await;
+        let (web, bk, _) = seed_hosts(&fx.db);
+        let (mut c, _) = authed(&mut fx).await;
+        let mut both = vec![web.id.clone(), bk.id.clone()];
+        both.sort();
+        assert_eq!(host_ids(&mut c, "WEB-1").await, vec![web.id.clone()], "名称");
+        assert_eq!(host_ids(&mut c, "db.INTERNAL").await, vec![bk.id.clone()], "地址");
+        assert_eq!(host_ids(&mut c, "deploy").await, vec![web.id.clone()], "用户");
+        assert_eq!(host_ids(&mut c, "线上").await, vec![web.id.clone()], "分组");
+        assert_eq!(host_ids(&mut c, "NGINX").await, vec![web.id.clone()], "标签");
+        assert_eq!(host_ids(&mut c, "  ").await, both, "空白查询等于不过滤");
+        assert!(host_ids(&mut c, "nothing-here").await.is_empty());
+        let v = c.call(M_HOSTS_LIST, json!(null)).await.unwrap().into_result().expect("不带参数也可以");
+        assert_eq!(serde_json::from_value::<HostsListResult>(v).unwrap().hosts.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn 列会话_只有_ssh_会话_标出当前活动标签() {
+        let mut fx = Fx::new(T).await;
+        fx.sessions.set(vec![
+            sess("s2", "h2", "ssh", "disconnected"),
+            sess("l1", "h1", "local", "connected"),
+            sess("s1", "h1", "ssh", "connected"),
+        ]);
+        fx.bridge.set_active(Some("s2".into()));
+        let (mut c, _) = authed(&mut fx).await;
+        let v = c.call(M_SESSIONS_LIST, json!({})).await.unwrap().into_result().unwrap();
+        assert_no_credentials(&v);
+        let r: SessionsListResult = serde_json::from_value(v).unwrap();
+        let ids: Vec<&str> = r.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["s1", "s2"], "本地终端不出现;按主机名、id 排序");
+        let s1 = &r.sessions[0];
+        assert_eq!(
+            (s1.host_id.as_str(), s1.host_name.as_str(), s1.user.as_str(), s1.addr.as_str(), s1.state.as_str()),
+            ("h1", "名-h1", "deploy", "10.0.1.5", "connected")
+        );
+        assert_eq!((s1.cols, s1.rows, s1.active, s1.busy.clone()), (120, 32, false, None));
+        assert!(r.sessions[1].active);
+
+        fx.bridge.set_active(Some("l1".into()));
+        let v = c.call(M_SESSIONS_LIST, json!(null)).await.unwrap().into_result().unwrap();
+        let r: SessionsListResult = serde_json::from_value(v).unwrap();
+        assert!(r.sessions.iter().all(|s| !s.active), "活动标签是本地终端时没有活动的 SSH 会话");
+    }
+
+    #[tokio::test]
+    async fn 平台关闭_cli_bridge_后请求返回_bridge_disabled_并断开_也不能再握手或配对() {
+        let mut fx = Fx::new(T).await;
+        let (mut c, tok) = authed(&mut fx).await;
+        set_flags(&fx.db, |f| f.cli_bridge = false);
+        assert_eq!(err_kind(c.call(M_HOSTS_LIST, json!({})).await), kind::BRIDGE_DISABLED);
+        assert!(c.is_closed().await, "关闭后断开连接");
+
+        let mut c = fx.client().await;
+        assert_eq!(err_kind(c.hello(&tok).await), kind::BRIDGE_DISABLED);
+        let mut c = fx.client().await;
+        let r = c.call(M_PAIR_REQUEST, json!({"name": "x", "cliVersion": "1", "protocol": PROTOCOL})).await;
+        assert_eq!(err_kind(r), kind::BRIDGE_DISABLED);
+
+        set_flags(&fx.db, |_| {});
+        let mut c = fx.client().await;
+        c.hello(&tok).await.unwrap().into_result().expect("重新打开后可以继续用");
+    }
+
+    #[tokio::test]
+    async fn 平台关闭_ai_时同样不可用() {
+        let mut fx = Fx::new(T).await;
+        let (mut c, _) = authed(&mut fx).await;
+        set_flags(&fx.db, |f| f.ai = false);
+        assert_eq!(err_kind(c.call(M_SESSIONS_LIST, json!({})).await), kind::BRIDGE_DISABLED);
+    }
+
+    #[tokio::test]
+    async fn 命令行_hosts_与_sessions() {
+        let mut fx = Fx::new(T).await;
+        let (web, _, _) = seed_hosts(&fx.db);
+        let store = temp_dir("bridge-cli-store");
+        let (tok, _) = fx.pair("Codex").await;
+        kite_cli::TokenStore::file(store.clone()).set("default", &tok).unwrap();
+
+        let (code, out, _) = cli(&fx, &store, &["sessions"]).await;
+        assert_eq!(code, kite_cli::exit::OK);
+        assert!(out.contains("没有已连接的 SSH 会话"), "{out}");
+
+        fx.sessions.set(vec![sess("s1", &web.id, "ssh", "connected"), sess("l1", &web.id, "local", "connected")]);
+        let (code, out, _) = cli(&fx, &store, &["hosts"]).await;
+        assert_eq!(code, kite_cli::exit::OK);
+        assert!(out.contains("prod-web-1") && out.contains("deploy@10.0.1.5:2222") && out.contains("线上"), "{out}");
+        assert!(out.contains("Backup-DB") && out.contains("s1"), "{out}");
+        assert!(!out.contains("k_secret_key_id"), "{out}");
+
+        let (code, out, _) = cli(&fx, &store, &["hosts", "backup"]).await;
+        assert_eq!(code, kite_cli::exit::OK);
+        assert!(out.contains("Backup-DB") && !out.contains("prod-web-1"), "{out}");
+
+        let (code, out, _) = cli(&fx, &store, &["hosts", "nothing-here"]).await;
+        assert_eq!(code, kite_cli::exit::OK);
+        assert!(out.contains("没有匹配"), "{out}");
+
+        let (code, out, _) = cli(&fx, &store, &["hosts", "--json"]).await;
+        assert_eq!(code, kite_cli::exit::OK);
+        let r: HostsListResult = serde_json::from_str(&out).expect("--json 输出合法 JSON");
+        assert_eq!(r.hosts.len(), 2);
+
+        let (code, out, _) = cli(&fx, &store, &["sessions"]).await;
+        assert_eq!(code, kite_cli::exit::OK);
+        assert!(out.contains("s1") && out.contains("deploy@10.0.1.5") && !out.contains("l1"), "{out}");
+        let (code, out, _) = cli(&fx, &store, &["sessions", "--json"]).await;
+        assert_eq!(code, kite_cli::exit::OK);
+        let r: SessionsListResult = serde_json::from_str(&out).unwrap();
+        assert_eq!(r.sessions.len(), 1);
+
+        set_flags(&fx.db, |f| f.cli_bridge = false);
+        let (code, _, err) = cli(&fx, &store, &["hosts"]).await;
+        assert_eq!(code, kite_cli::exit::UNAVAILABLE);
+        assert!(err.contains("管理员"), "{err}");
     }
 }

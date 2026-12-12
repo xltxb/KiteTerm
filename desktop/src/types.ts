@@ -253,6 +253,8 @@ export interface Features {
   aiSummary: boolean;
   /** Agent 能执行命令,与前三项「生成文本给人看」性质不同,单独可禁 */
   aiAgent: boolean;
+  /** 本机接口(kite 命令行 / MCP),与 ai 取与 */
+  cliBridge: boolean;
   emailVerify: boolean;
   totpRequired: boolean;
   multiDevice: boolean;
@@ -325,6 +327,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
 export interface BridgeStatus {
   enabled: boolean;
   listening: boolean;
+  /** 管理平台关闭了 cliBridge 或 ai:此时即使打开也不监听 */
+  blocked: boolean;
   endpoint: string;
   /** 启动监听失败的原因 */
   error: string | null;

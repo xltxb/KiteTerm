@@ -72,7 +72,9 @@ export function BridgeSection() {
       </div>
       {status?.enabled && (
         <div className="fs-sm lh-snug py-6">
-          {status.listening ? (
+          {status.blocked ? (
+            <span className="t-danger">管理员已关闭外部工具访问,本机接口暂停监听;重新开放后会自动恢复</span>
+          ) : status.listening ? (
             <span className="t-muted">
               正在监听 <span className="mono">{status.endpoint}</span>
             </span>
