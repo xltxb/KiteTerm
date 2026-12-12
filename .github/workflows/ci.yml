@@ -4,9 +4,9 @@ name: CI
 
 on:
   push:
-    paths: ["desktop/**", ".github/workflows/ci.yml"]
+    paths: ["desktop/**", ".github/workflows/ci.yml", ".github/scripts/**"]
   pull_request:
-    paths: ["desktop/**", ".github/workflows/ci.yml"]
+    paths: ["desktop/**", ".github/workflows/ci.yml", ".github/scripts/**"]
   workflow_dispatch:
 
 concurrency:
@@ -41,14 +41,14 @@ jobs:
       - name: 前端测试与类型检查
         run: |
           set -o pipefail
-          run_logged() { "$@" 2>&1 | tee -a "$RUNNER_TEMP/step.log" || { tail -c 3500 "$RUNNER_TEMP/step.log" | python3 -c 'import sys;d=sys.stdin.read().replace("%","%25").replace("\r","").replace("\n","%0A");print("::error title=失败日志::"+d)'; return 1; }; }
+          run_logged() { "$@" 2>&1 | tee -a "$RUNNER_TEMP/step.log" || { python3 "$GITHUB_WORKSPACE/.github/scripts/fail_log.py" "$RUNNER_TEMP/step.log"; return 1; }; }
           run_logged pnpm test
           run_logged npx tsc --noEmit -p .
       - name: Rust 测试
         working-directory: desktop/src-tauri
         run: |
           set -o pipefail
-          run_logged() { "$@" 2>&1 | tee -a "$RUNNER_TEMP/step.log" || { tail -c 3500 "$RUNNER_TEMP/step.log" | python3 -c 'import sys;d=sys.stdin.read().replace("%","%25").replace("\r","").replace("\n","%0A");print("::error title=失败日志::"+d)'; return 1; }; }
+          run_logged() { "$@" 2>&1 | tee -a "$RUNNER_TEMP/step.log" || { python3 "$GITHUB_WORKSPACE/.github/scripts/fail_log.py" "$RUNNER_TEMP/step.log"; return 1; }; }
           run_logged cargo test --workspace
 
   android:
@@ -79,7 +79,7 @@ jobs:
           # 运行器预装的 NDK 路径是机器环境变量,`env` 上下文里取不到
           export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           set -o pipefail
-          run_logged() { "$@" 2>&1 | tee -a "$RUNNER_TEMP/step.log" || { tail -c 3500 "$RUNNER_TEMP/step.log" | python3 -c 'import sys;d=sys.stdin.read().replace("%","%25").replace("\r","").replace("\n","%0A");print("::error title=失败日志::"+d)'; return 1; }; }
+          run_logged() { "$@" 2>&1 | tee -a "$RUNNER_TEMP/step.log" || { python3 "$GITHUB_WORKSPACE/.github/scripts/fail_log.py" "$RUNNER_TEMP/step.log"; return 1; }; }
           run_logged pnpm tauri android init --ci
           run_logged pnpm tauri android build --debug --apk --target aarch64 --ci
       - uses: actions/upload-artifact@v4
@@ -111,6 +111,6 @@ jobs:
         run: |
           brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
           set -o pipefail
-          run_logged() { "$@" 2>&1 | tee -a "$RUNNER_TEMP/step.log" || { tail -c 3500 "$RUNNER_TEMP/step.log" | python3 -c 'import sys;d=sys.stdin.read().replace("%","%25").replace("\r","").replace("\n","%0A");print("::error title=失败日志::"+d)'; return 1; }; }
+          run_logged() { "$@" 2>&1 | tee -a "$RUNNER_TEMP/step.log" || { python3 "$GITHUB_WORKSPACE/.github/scripts/fail_log.py" "$RUNNER_TEMP/step.log"; return 1; }; }
           run_logged pnpm tauri ios init --ci
           run_logged pnpm tauri ios build --debug --target aarch64-sim --ci
