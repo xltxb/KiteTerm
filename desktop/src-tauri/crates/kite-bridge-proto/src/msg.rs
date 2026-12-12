@@ -39,6 +39,9 @@ pub mod kind {
     pub const SHELL_UNSUPPORTED: &str = "SHELL_UNSUPPORTED";
     /// 命令不在只读白名单内,需要用户批准
     pub const APPROVAL_REQUIRED: &str = "APPROVAL_REQUIRED";
+    pub const APPROVAL_DENIED: &str = "APPROVAL_DENIED";
+    pub const APPROVAL_TIMEOUT: &str = "APPROVAL_TIMEOUT";
+    pub const RATE_LIMITED: &str = "RATE_LIMITED";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -255,6 +258,9 @@ pub struct CommandRunParams {
     /// 给用户看的说明(审批弹窗里标注为「客户端说明」)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// 只对需批准的命令生效:等批准 + 执行的总上限(秒),默认 120,最大 600
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_sec: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

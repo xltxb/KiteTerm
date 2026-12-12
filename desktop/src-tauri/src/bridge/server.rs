@@ -61,6 +61,32 @@ pub trait Ui: Send + Sync + 'static {
     fn activity_changed(&self) {}
     /// 请前端确认终端空闲
     fn idle_check(&self, _r: &IdleRequest) {}
+    /// 请用户批准一条外部命令
+    fn approval_request(&self, _p: &ApprovalPrompt) {}
+    /// 审批弹窗已失效(超时 / 客户端离开)
+    fn approval_closed(&self, _id: &str) {}
+    /// 放弃等待一条外部命令:它可能还在终端里运行,请前端给出「终端已空闲」入口
+    fn terminal_stale(&self, _session_id: &str) {}
+}
+
+/// 审批弹窗的内容;命令原文由后端保存,前端只回 批准 / 拒绝 + id
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalPrompt {
+    pub id: String,
+    /// 配对时登记的名称(不是本次请求自报的)
+    pub client_name: String,
+    pub session_id: String,
+    pub host_name: String,
+    pub user: String,
+    pub addr: String,
+    pub command: String,
+    /// 只读判定给出的「需批准」原因
+    pub why: String,
+    /// 客户端附带的说明(不可信,界面上明确标注出处)
+    pub client_reason: Option<String>,
+    /// 多少秒后自动拒绝
+    pub timeout_sec: u64,
 }
 
 /// 各类等待的上限
@@ -73,6 +99,8 @@ pub struct Timeouts {
     pub consent: Duration,
     /// 等前端回答终端是否空闲
     pub idle: Duration,
+    /// 需批准的命令:等批准 + 执行的默认总上限(请求可用 timeoutSec 另指定)
+    pub approval: Duration,
 }
 
 impl Default for Timeouts {
@@ -82,9 +110,15 @@ impl Default for Timeouts {
             screen: Duration::from_secs(2),
             consent: Duration::from_secs(60),
             idle: Duration::from_secs(2),
+            approval: Duration::from_secs(DEFAULT_APPROVAL_SEC),
         }
     }
 }
+
+pub const DEFAULT_APPROVAL_SEC: u64 = 120;
+pub const MAX_APPROVAL_SEC: u32 = 600;
+/// 每个客户端每分钟最多发起多少次 command.run
+pub const RATE_PER_MIN: usize = 30;
 
 pub type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
@@ -93,8 +127,9 @@ pub trait SessionSource: Send + Sync + 'static {
     fn sessions(&self) -> Vec<SessionInfo>;
     /// 远端登录 shell 能不能跑包装后的命令;`Err` 带给用户看的原因。探测本身失败按能跑处理
     fn check_shell<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, std::result::Result<(), String>>;
-    /// 在会话终端里执行一条已判定为只读的命令(与 AI 分步执行同一条注入链路)
-    fn exec<'a>(&'a self, session_id: &'a str, step_id: &'a str, command: &'a str) -> BoxFut<'a, Result<AgentStepResult>>;
+    /// 在会话终端里执行命令(与 AI 分步执行同一条注入链路)。`approved=false` 只用于本地判定为只读的命令
+    /// (自动执行,30 秒上限);`approved=true` 只在用户于桌面端点了批准后传入
+    fn exec<'a>(&'a self, session_id: &'a str, step_id: &'a str, command: &'a str, approved: bool) -> BoxFut<'a, Result<AgentStepResult>>;
     /// 放弃等待指明的那一步(命令可能还在跑,会话转入残留状态)
     fn cancel(&self, session_id: &str, step_id: &str);
 }
@@ -113,8 +148,8 @@ impl SessionSource for crate::ssh::SessionManager {
             }
         })
     }
-    fn exec<'a>(&'a self, session_id: &'a str, step_id: &'a str, command: &'a str) -> BoxFut<'a, Result<AgentStepResult>> {
-        Box::pin(crate::agent::exec_step(self, session_id, step_id, command, true, false))
+    fn exec<'a>(&'a self, session_id: &'a str, step_id: &'a str, command: &'a str, approved: bool) -> BoxFut<'a, Result<AgentStepResult>> {
+        Box::pin(crate::agent::exec_step(self, session_id, step_id, command, !approved, approved))
     }
     fn cancel(&self, session_id: &str, step_id: &str) {
         let _ = crate::agent::send_gate_control(self, session_id, crate::ssh::Ctl::AgentCancel(step_id.to_string()));
@@ -148,6 +183,10 @@ pub struct Bridge {
     idle: Mutex<HashMap<String, oneshot::Sender<std::result::Result<(), String>>>>,
     /// 已确认登录 shell 能跑包装后命令的会话(断开后作废)
     shell_ok: Mutex<std::collections::HashSet<String>>,
+    /// 挂起中的审批:审批 id → 回复通道
+    pub(crate) approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    /// 各客户端最近一分钟内 command.run 的时间
+    rate: Mutex<HashMap<String, std::collections::VecDeque<Instant>>>,
 }
 
 /// 外部命令对会话的占用;离开作用域即释放
@@ -194,6 +233,8 @@ impl Bridge {
             leases: Mutex::new(Leases::default()),
             idle: Mutex::new(HashMap::new()),
             shell_ok: Mutex::new(std::collections::HashSet::new()),
+            approvals: Mutex::new(HashMap::new()),
+            rate: Mutex::new(HashMap::new()),
         })
     }
 
@@ -258,6 +299,105 @@ impl Bridge {
         }
         let (_, tx) = slot.take().unwrap();
         tx.send(allow).is_ok()
+    }
+
+    /// 用户在审批弹窗里点了批准 / 拒绝;`id` 不是挂起中的审批(已超时、已处理)时返回 false
+    pub fn respond_approval(&self, id: &str, approve: bool) -> bool {
+        // 持锁发送:等待方在锁内移除失败后 try_recv,一定能看到这里发出的决定
+        let mut m = self.approvals.lock().unwrap();
+        match m.remove(id) {
+            Some(tx) => tx.send(approve).is_ok(),
+            None => false,
+        }
+    }
+
+    /// 滑动一分钟窗口内的次数限制
+    fn check_rate(&self, client_id: &str) -> std::result::Result<(), RpcError> {
+        let now = Instant::now();
+        let mut m = self.rate.lock().unwrap();
+        let q = m.entry(client_id.to_string()).or_default();
+        while q.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60)) {
+            q.pop_front();
+        }
+        if q.len() >= RATE_PER_MIN {
+            return Err(RpcError::new(kind::RATE_LIMITED, format!("每分钟最多执行 {RATE_PER_MIN} 条命令,稍后再试")));
+        }
+        q.push_back(now);
+        Ok(())
+    }
+
+    /// 弹审批并等用户决定;到 `deadline` 自动拒绝
+    #[allow(clippy::too_many_arguments)]
+    async fn ask_approval(
+        &self,
+        client: &store::BridgeClient,
+        s: &SessionInfo,
+        command: &str,
+        why: String,
+        client_reason: Option<String>,
+        total: Duration,
+        deadline: tokio::time::Instant,
+        r: &mut Reader,
+        tok: &CancellationToken,
+    ) -> std::result::Result<(), RpcError> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let (tx, mut rx) = oneshot::channel();
+        self.approvals.lock().unwrap().insert(id.clone(), tx);
+        self.ui.approval_request(&ApprovalPrompt {
+            id: id.clone(),
+            client_name: client.name.clone(),
+            session_id: s.id.clone(),
+            host_name: s.host_name.clone(),
+            user: s.user.clone(),
+            addr: s.addr.clone(),
+            command: command.to_string(),
+            why,
+            client_reason,
+            timeout_sec: total.as_secs(),
+        });
+        // None = 超时,Some(None) = 客户端离开,Some(Some(b)) = 用户决定
+        let got = tokio::select! {
+            d = &mut rx => Some(d.ok()),
+            _ = tokio::time::sleep_until(deadline) => None,
+            _ = tok.cancelled() => Some(None),
+            _ = client_gone(r) => Some(None),
+        };
+        let decided = match got {
+            Some(Some(b)) => Some(b),
+            other => {
+                if self.approvals.lock().unwrap().remove(&id).is_some() {
+                    self.ui.approval_closed(&id);
+                    return Err(match other {
+                        None => RpcError::new(kind::APPROVAL_TIMEOUT, "用户没有及时批准,已自动拒绝"),
+                        _ => RpcError::new(kind::BAD_REQUEST, "连接已断开"),
+                    });
+                }
+                // 用户恰好在到期的同时点了:以用户的决定为准
+                rx.try_recv().ok()
+            }
+        };
+        if decided == Some(true) {
+            return Ok(());
+        }
+        let _ = activity::log(
+            &self.db,
+            &activity::Entry {
+                client_id: &client.id,
+                client_name: &client.name,
+                session_id: &s.id,
+                host_name: &s.host_name,
+                action: activity::ACT_COMMAND_DENIED,
+                detail: command,
+            },
+        );
+        self.ui.activity_changed();
+        Err(RpcError::new(kind::APPROVAL_DENIED, "用户拒绝执行这条命令"))
+    }
+
+    /// 放弃等待一步:命令可能还在跑,会话转入残留,请前端给出「终端已空闲」入口
+    fn abandon_step(&self, session_id: &str, step_id: &str) {
+        self.sessions.cancel(session_id, step_id);
+        self.ui.terminal_stale(session_id);
     }
 
     /// 前端切换标签时上报当前活动会话
@@ -615,6 +755,13 @@ impl Bridge {
         if command.is_empty() {
             return Err(RpcError::new(kind::BAD_REQUEST, "命令不能为空"));
         }
+        let total = match p.timeout_sec {
+            None => self.t.approval,
+            Some(n) if (1..=MAX_APPROVAL_SEC).contains(&n) => Duration::from_secs(n.into()),
+            Some(_) => return Err(RpcError::new(kind::BAD_REQUEST, format!("timeoutSec 需在 1–{MAX_APPROVAL_SEC} 之间"))),
+        };
+        let deadline = tokio::time::Instant::now() + total;
+        self.check_rate(&client.id)?;
         let all = self.ssh_sessions();
         {
             let live: std::collections::HashSet<&str> =
@@ -625,12 +772,10 @@ impl Bridge {
         if s.state != "connected" {
             return Err(RpcError::new(kind::SESSION_NOT_FOUND, format!("会话 {} 当前未连接,请先在 KiteTerm 中重新连接", s.id)));
         }
-        if let crate::cmdguard::Verdict::NeedsApproval(why) = crate::cmdguard::judge(command) {
-            return Err(RpcError::new(
-                kind::APPROVAL_REQUIRED,
-                format!("这条命令需要用户批准({why}),目前外部工具只能自动执行只读命令"),
-            ));
-        }
+        let needs = match crate::cmdguard::judge(command) {
+            crate::cmdguard::Verdict::NeedsApproval(why) => Some(why),
+            _ => None,
+        };
 
         let _lease = self.take_lease(&s.id)?;
         if !self.shell_ok.lock().unwrap().contains(&s.id) {
@@ -639,17 +784,32 @@ impl Bridge {
             }
             self.shell_ok.lock().unwrap().insert(s.id.clone());
         }
+        let approved = needs.is_some();
+        if let Some(why) = needs {
+            self.ask_approval(client, &s, command, why.to_string(), p.reason.clone(), total, deadline, r, tok).await?;
+        }
+        // 批准后再确认一次:等批准期间用户可能开始打字了
         self.ensure_idle(&s.id, tok).await?;
 
         let step_id = uuid::Uuid::new_v4().to_string();
+        let exec = self.sessions.exec(&s.id, &step_id, command, approved);
+        tokio::pin!(exec);
         let out = tokio::select! {
-            res = self.sessions.exec(&s.id, &step_id, command) => res,
+            res = &mut exec => res,
+            // 批准的步骤:到总时限放弃等待,交回已收到的输出(命令可能还在跑,不补发 Ctrl-C)
+            _ = tokio::time::sleep_until(deadline), if approved => {
+                self.abandon_step(&s.id, &step_id);
+                match tokio::time::timeout(Duration::from_secs(5), &mut exec).await {
+                    Ok(res) => res,
+                    Err(_) => return Err(RpcError::new("INTERNAL", "放弃等待后会话没有交回输出")),
+                }
+            }
             _ = client_gone(r) => {
-                self.sessions.cancel(&s.id, &step_id);
+                self.abandon_step(&s.id, &step_id);
                 return Err(RpcError::new(kind::BAD_REQUEST, "连接已断开"));
             }
             _ = tok.cancelled() => {
-                self.sessions.cancel(&s.id, &step_id);
+                self.abandon_step(&s.id, &step_id);
                 return Err(RpcError::new(kind::BAD_REQUEST, "连接已断开"));
             }
         };
@@ -677,15 +837,15 @@ impl Bridge {
                 client_name: &client.name,
                 session_id: &s.id,
                 host_name: &s.host_name,
-                action: activity::ACT_COMMAND_RUN,
+                action: if approved { activity::ACT_COMMAND_APPROVED } else { activity::ACT_COMMAND_RUN },
                 detail: &format!("{command}({outcome})"),
             },
         );
         self.ui.activity_changed();
         Ok(json(&CommandRunResult {
-            session: s.id,
-            host: s.host_name,
-            verdict: "readonly".into(),
+            session: s.id.clone(),
+            host: s.host_name.clone(),
+            verdict: if approved { "approved" } else { "readonly" }.into(),
             exit_code: res.exit_code,
             ended_by,
             output: res.output,
@@ -981,6 +1141,9 @@ mod tests {
         ConsentClosed(String),
         Activity,
         Idle(IdleRequest),
+        Approval(ApprovalPrompt),
+        ApprovalClosed(String),
+        Stale(String),
     }
     struct TestUi(mpsc::UnboundedSender<Ev>);
     impl Ui for TestUi {
@@ -1008,6 +1171,15 @@ mod tests {
         fn idle_check(&self, r: &IdleRequest) {
             let _ = self.0.send(Ev::Idle(r.clone()));
         }
+        fn approval_request(&self, p: &ApprovalPrompt) {
+            let _ = self.0.send(Ev::Approval(p.clone()));
+        }
+        fn approval_closed(&self, id: &str) {
+            let _ = self.0.send(Ev::ApprovalClosed(id.into()));
+        }
+        fn terminal_stale(&self, sid: &str) {
+            let _ = self.0.send(Ev::Stale(sid.into()));
+        }
     }
 
     /// 假会话:列表可设;shell 探测结果可设;执行按队列依次给结果,队列空时一直挂着
@@ -1018,7 +1190,9 @@ mod tests {
         shell_calls: Mutex<Vec<String>>,
         results: Mutex<std::collections::VecDeque<std::result::Result<AgentStepResult, String>>>,
         execs: Mutex<Vec<(String, String, String)>>,
+        approved: Mutex<Vec<bool>>,
         cancels: Mutex<Vec<(String, String)>>,
+        cancel_note: tokio::sync::Notify,
     }
     impl SessionSource for FakeSessions {
         fn sessions(&self) -> Vec<SessionInfo> {
@@ -1029,18 +1203,24 @@ mod tests {
             let r = self.shell_err.lock().unwrap().clone();
             Box::pin(async move { r.map_or(Ok(()), Err) })
         }
-        fn exec<'a>(&'a self, sid: &'a str, step: &'a str, cmd: &'a str) -> BoxFut<'a, Result<AgentStepResult>> {
+        fn exec<'a>(&'a self, sid: &'a str, step: &'a str, cmd: &'a str, approved: bool) -> BoxFut<'a, Result<AgentStepResult>> {
             self.execs.lock().unwrap().push((sid.into(), step.into(), cmd.into()));
+            self.approved.lock().unwrap().push(approved);
             let next = self.results.lock().unwrap().pop_front();
             Box::pin(async move {
                 match next {
                     Some(r) => r.map_err(crate::error::AppError),
-                    None => std::future::pending().await,
+                    // 队列空:一直跑,直到被 cancel(像真的 gate 一样交回已收到的输出)
+                    None => {
+                        self.cancel_note.notified().await;
+                        Ok(step_result(130, "partial", crate::agent::StepEnd::Interrupted))
+                    }
                 }
             })
         }
         fn cancel(&self, sid: &str, step: &str) {
             self.cancels.lock().unwrap().push((sid.into(), step.into()));
+            self.cancel_note.notify_one();
         }
     }
     impl FakeSessions {
@@ -1084,7 +1264,7 @@ mod tests {
     }
     impl Fx {
         async fn new(timeout: Duration) -> Fx {
-            Fx::with(Timeouts { pair: timeout, screen: Duration::from_millis(500), consent: Duration::from_secs(3), idle: Duration::from_millis(500) }).await
+            Fx::with(Timeouts { pair: timeout, screen: Duration::from_millis(500), consent: Duration::from_secs(3), idle: Duration::from_millis(500), approval: Duration::from_secs(3) }).await
         }
         async fn with(t: Timeouts) -> Fx {
             let dir = temp_dir("bridge-srv");
@@ -1783,7 +1963,7 @@ mod tests {
 
     #[tokio::test]
     async fn 无人确认到期返回_screen_denied_并关闭弹窗() {
-        let mut fx = Fx::with(Timeouts { pair: T, screen: Duration::from_millis(500), consent: Duration::from_millis(300), idle: Duration::from_millis(500) }).await;
+        let mut fx = Fx::with(Timeouts { pair: T, screen: Duration::from_millis(500), consent: Duration::from_millis(300), idle: Duration::from_millis(500), approval: Duration::from_secs(3) }).await;
         fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
         let (c, _) = authed(&mut fx).await;
         let task = read_bg(c, json!({"session": "s1"}));
@@ -1884,7 +2064,7 @@ mod tests {
 
     #[tokio::test]
     async fn 前端不响应时超时返回_screen_unavailable_前端报错也一样() {
-        let mut fx = Fx::with(Timeouts { pair: T, screen: Duration::from_millis(200), consent: Duration::from_secs(3), idle: Duration::from_millis(500) }).await;
+        let mut fx = Fx::with(Timeouts { pair: T, screen: Duration::from_millis(200), consent: Duration::from_secs(3), idle: Duration::from_millis(500), approval: Duration::from_secs(3) }).await;
         scr::set_policy(&fx.db, ScreenPolicy::Always).unwrap();
         fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
         let (c, _) = authed(&mut fx).await;
@@ -2025,6 +2205,10 @@ mod tests {
 
     // ---- command.run (#82) ----
 
+    fn step_result(code: i32, out: &str, ended: crate::agent::StepEnd) -> AgentStepResult {
+        step(code, out, ended)
+    }
+
     fn step(code: i32, out: &str, ended: crate::agent::StepEnd) -> AgentStepResult {
         AgentStepResult {
             auto_ran: true,
@@ -2064,6 +2248,24 @@ mod tests {
             let q = self.idle_req().await;
             assert!(self.bridge.idle_reply(&q.req_id, r));
             q
+        }
+        async fn approval(&mut self) -> ApprovalPrompt {
+            match self.next_screen_ev().await {
+                Ev::Approval(p) => p,
+                e => panic!("期望审批弹窗,得到 {e:?}"),
+            }
+        }
+        async fn approval_closed(&mut self) -> String {
+            match self.next_screen_ev().await {
+                Ev::ApprovalClosed(id) => id,
+                e => panic!("期望审批弹窗关闭,得到 {e:?}"),
+            }
+        }
+        async fn stale(&mut self) -> String {
+            match self.next_screen_ev().await {
+                Ev::Stale(sid) => sid,
+                e => panic!("期望「终端已空闲」入口,得到 {e:?}"),
+            }
         }
         /// 一段时间内没有空闲检查(说明没走到执行那一步)
         async fn no_idle_req(&mut self) {
@@ -2127,8 +2329,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 需批准的命令一律不执行_返回_approval_required() {
-        let (mut fx, mut c) = run_fx().await;
+    async fn 需批准的命令一律先弹审批_拒绝则不执行() {
+        let (mut fx, c) = run_fx().await;
+        let mut c = Some(c);
         let samples = [
             "rm -rf /tmp/x",
             "sudo systemctl restart nginx",
@@ -2151,9 +2354,16 @@ mod tests {
             "",
         ];
         for cmd in samples {
-            let e = run_err(c.call(M_COMMAND_RUN, json!({"session": "s1", "command": cmd})).await);
-            let want = if cmd.is_empty() { kind::BAD_REQUEST } else { kind::APPROVAL_REQUIRED };
-            assert_eq!(e.kind(), want, "{cmd}: {}", e.message);
+            let task = run_bg(c.take().unwrap(), json!({"session": "s1", "command": cmd}));
+            if !cmd.is_empty() {
+                let p = fx.approval().await;
+                assert_eq!(p.command, cmd, "弹窗里是命令原文");
+                assert!(fx.bridge.respond_approval(&p.id, false));
+            }
+            let (r, back) = task.await.unwrap();
+            c = Some(back);
+            let want = if cmd.is_empty() { kind::BAD_REQUEST } else { kind::APPROVAL_DENIED };
+            assert_eq!(run_err(r).kind(), want, "{cmd}");
         }
         assert!(fx.sessions.execs().is_empty(), "一条都不能执行");
         fx.no_idle_req().await;
@@ -2161,7 +2371,7 @@ mod tests {
 
     #[tokio::test]
     async fn 终端不空闲时不执行_返回_terminal_not_idle() {
-        let mut fx = Fx::with(Timeouts { pair: T, screen: Duration::from_millis(500), consent: Duration::from_secs(3), idle: Duration::from_millis(300) }).await;
+        let mut fx = Fx::with(Timeouts { pair: T, screen: Duration::from_millis(500), consent: Duration::from_secs(3), idle: Duration::from_millis(300), approval: Duration::from_secs(3) }).await;
         fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
         let (c, _) = authed(&mut fx).await;
         let task = run_bg(c, json!({"session": "s1", "command": "ls"}));
@@ -2335,10 +2545,24 @@ mod tests {
         let r: CommandRunResult = serde_json::from_str(&out).unwrap();
         assert_eq!((r.exit_code, r.output.as_str(), r.verdict.as_str()), (2, "x", "readonly"));
 
-        // 需批准 → DENIED,并说明原因
-        let (code, _, err) = run(&["run", "s1", "rm", "-rf", "/tmp/x"]).await.unwrap();
+        // 需批准:用户拒绝 → DENIED
+        let t = run(&["run", "s1", "rm", "-rf", "/tmp/x"]);
+        let p = fx.approval().await;
+        assert_eq!(p.command, "rm -rf /tmp/x");
+        fx.bridge.respond_approval(&p.id, false);
+        let (code, _, err) = t.await.unwrap();
         assert_eq!(code, kite_cli::exit::DENIED);
-        assert!(err.contains("批准"), "{err}");
+        assert!(err.contains("拒绝"), "{err}");
+
+        // 批准后执行,退出码同远端;--timeout 传给桌面端
+        fx.sessions.push(Ok(step(0, "done", StepEnd::Exit)));
+        let t = run(&["run", "--timeout", "300", "s1", "rm", "a"]);
+        let p = fx.approval().await;
+        assert_eq!(p.timeout_sec, 300);
+        fx.bridge.respond_approval(&p.id, true);
+        fx.idle(Ok(())).await;
+        let (code, out, _) = t.await.unwrap();
+        assert_eq!((code, out.as_str()), (0, "done\n"));
 
         // 终端不空闲 → BUSY
         let t = run(&["run", "s1", "uptime"]);
@@ -2352,5 +2576,175 @@ mod tests {
         let (code, _, err) = run(&["run", "s1", "uptime"]).await.unwrap();
         assert_eq!(code, kite_cli::exit::BUSY);
         assert!(err.contains("AI"), "{err}");
+    }
+
+
+    // ---- 审批 (#83) ----
+
+    fn approval_fx_timeouts(approval: Duration) -> Timeouts {
+        Timeouts { pair: T, screen: Duration::from_millis(500), consent: Duration::from_secs(3), idle: Duration::from_millis(500), approval }
+    }
+
+    #[tokio::test]
+    async fn 需批准的命令弹审批_批准后按已批准执行_记活动日志() {
+        let (mut fx, c) = run_fx().await;
+        fx.sessions.push(Ok(step(0, "restarted", crate::agent::StepEnd::Exit)));
+        let task = run_bg(c, json!({"session": "名-h1", "command": "sudo systemctl restart nginx", "reason": "重新加载配置"}));
+        let p = fx.approval().await;
+        assert_eq!(p.client_name, "工具", "来自配对记录里的名称");
+        assert_eq!((p.session_id.as_str(), p.host_name.as_str(), p.user.as_str(), p.addr.as_str()), ("s1", "名-h1", "deploy", "10.0.1.5"));
+        assert_eq!(p.command, "sudo systemctl restart nginx");
+        assert!(!p.why.is_empty(), "要写明需批准的原因");
+        assert_eq!(p.client_reason.as_deref(), Some("重新加载配置"));
+        assert_eq!(p.timeout_sec, 3);
+        assert!(fx.sessions.execs().is_empty(), "批准前不执行");
+        assert!(fx.bridge.respond_approval(&p.id, true));
+        assert!(!fx.bridge.respond_approval(&p.id, true), "同一个审批只能回复一次");
+        // 批准后再确认终端空闲(等批准期间用户可能开始打字了)
+        fx.idle(Ok(())).await;
+        let res = run_result(task.await.unwrap().0);
+        assert_eq!(res.verdict, "approved");
+        assert_eq!((res.exit_code, res.output.as_str()), (0, "restarted"));
+        assert_eq!(fx.sessions.execs()[0].2, "sudo systemctl restart nginx", "执行的是登记时的原文");
+        assert_eq!(*fx.sessions.approved.lock().unwrap(), vec![true]);
+        let a = &activity::list(&fx.db).unwrap()[0];
+        assert_eq!(a.action, activity::ACT_COMMAND_APPROVED);
+        assert!(a.detail.contains("sudo systemctl restart nginx") && a.detail.contains("退出码 0"), "{}", a.detail);
+    }
+
+    #[tokio::test]
+    async fn 只读命令不弹审批_按自动执行() {
+        let (mut fx, c) = run_fx().await;
+        fx.sessions.push(Ok(step(0, "up", crate::agent::StepEnd::Exit)));
+        let task = run_bg(c, json!({"session": "s1", "command": "uptime"}));
+        fx.idle(Ok(())).await;
+        assert_eq!(run_result(task.await.unwrap().0).verdict, "readonly");
+        assert_eq!(*fx.sessions.approved.lock().unwrap(), vec![false]);
+    }
+
+    #[tokio::test]
+    async fn 拒绝审批返回_approval_denied_不执行_记活动日志() {
+        let (mut fx, c) = run_fx().await;
+        let task = run_bg(c, json!({"session": "s1", "command": "rm -rf /tmp/x"}));
+        let p = fx.approval().await;
+        assert!(fx.bridge.respond_approval(&p.id, false));
+        let e = run_err(task.await.unwrap().0);
+        assert_eq!(e.kind(), kind::APPROVAL_DENIED);
+        assert!(fx.sessions.execs().is_empty());
+        fx.no_idle_req().await;
+        let a = &activity::list(&fx.db).unwrap()[0];
+        assert_eq!(a.action, activity::ACT_COMMAND_DENIED);
+        assert!(a.detail.contains("rm -rf /tmp/x"), "{}", a.detail);
+        assert!(!fx.bridge.respond_approval("nope", true), "未知 id 无效");
+    }
+
+    #[tokio::test]
+    async fn 审批超时自动拒绝并关闭弹窗() {
+        let mut fx = Fx::with(approval_fx_timeouts(Duration::from_millis(300))).await;
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
+        let (c, _) = authed(&mut fx).await;
+        let task = run_bg(c, json!({"session": "s1", "command": "rm a"}));
+        let p = fx.approval().await;
+        assert_eq!(fx.approval_closed().await, p.id);
+        let (r, c) = task.await.unwrap();
+        assert_eq!(run_err(r).kind(), kind::APPROVAL_TIMEOUT);
+        assert!(!fx.bridge.respond_approval(&p.id, true), "到期后再点无效");
+        assert!(fx.sessions.execs().is_empty());
+        assert!(fx.bridge.approvals.lock().unwrap().is_empty(), "不留挂起的审批");
+        // 租约已释放:下一条照常
+        let task = run_bg(c, json!({"session": "s1", "command": "rm b"}));
+        let p = fx.approval().await;
+        fx.bridge.respond_approval(&p.id, false);
+        assert_eq!(run_err(task.await.unwrap().0).kind(), kind::APPROVAL_DENIED);
+    }
+
+    #[tokio::test]
+    async fn timeout_sec_指定审批总时限_超出范围报错() {
+        let (mut fx, mut c) = run_fx().await;
+        for bad in [0, MAX_APPROVAL_SEC + 1] {
+            let e = run_err(c.call(M_COMMAND_RUN, json!({"session": "s1", "command": "rm a", "timeoutSec": bad})).await);
+            assert_eq!(e.kind(), kind::BAD_REQUEST, "{bad}");
+        }
+        let task = run_bg(c, json!({"session": "s1", "command": "rm a", "timeoutSec": 600}));
+        let p = fx.approval().await;
+        assert_eq!(p.timeout_sec, 600);
+        fx.bridge.respond_approval(&p.id, false);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn 批准后执行超过总时限_放弃等待_交回已收到的输出_给出终端已空闲入口() {
+        let mut fx = Fx::with(approval_fx_timeouts(Duration::from_millis(800))).await;
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
+        let (c, _) = authed(&mut fx).await;
+        let task = run_bg(c, json!({"session": "s1", "command": "make deploy"}));
+        let p = fx.approval().await;
+        fx.bridge.respond_approval(&p.id, true);
+        fx.idle(Ok(())).await;
+        // 执行一直不结束:到总时限放弃等待
+        assert_eq!(fx.stale().await, "s1");
+        let res = run_result(task.await.unwrap().0);
+        assert_eq!((res.ended_by.as_str(), res.output.as_str()), ("interrupted", "partial"));
+        let (execs, cancels) = (fx.sessions.execs(), fx.sessions.cancels.lock().unwrap().clone());
+        assert_eq!(cancels, vec![("s1".to_string(), execs[0].1.clone())], "取消的是同一步");
+    }
+
+    #[tokio::test]
+    async fn 等审批时客户端断开_关闭弹窗不执行() {
+        let (mut fx, c) = run_fx().await;
+        let task = run_bg(c, json!({"session": "s1", "command": "rm a"}));
+        let p = fx.approval().await;
+        task.abort();
+        assert_eq!(fx.approval_closed().await, p.id);
+        assert!(!fx.bridge.respond_approval(&p.id, true), "弹窗已失效");
+        assert!(fx.sessions.execs().is_empty());
+        // 租约已释放
+        let (c2, _) = authed(&mut fx).await;
+        fx.sessions.push(Ok(step(0, "", crate::agent::StepEnd::Exit)));
+        let task = run_bg(c2, json!({"session": "s1", "command": "ls"}));
+        fx.idle(Ok(())).await;
+        run_result(task.await.unwrap().0);
+    }
+
+    #[tokio::test]
+    async fn 执行中客户端断开_取消同一步并给出终端已空闲入口() {
+        let (mut fx, c) = run_fx().await;
+        let task = run_bg(c, json!({"session": "s1", "command": "ls"}));
+        fx.idle(Ok(())).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        task.abort();
+        assert_eq!(fx.stale().await, "s1");
+        assert_eq!(fx.sessions.cancels.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn 多个审批各自独立() {
+        let (mut fx, c1) = run_fx().await;
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected"), sess("s2", "h2", "ssh", "connected")]);
+        let (c2, _) = authed(&mut fx).await;
+        let t1 = run_bg(c1, json!({"session": "s1", "command": "rm a"}));
+        let p1 = fx.approval().await;
+        let t2 = run_bg(c2, json!({"session": "s2", "command": "rm b"}));
+        let p2 = fx.approval().await;
+        assert_ne!(p1.id, p2.id);
+        assert!(fx.bridge.respond_approval(&p2.id, false));
+        assert_eq!(run_err(t2.await.unwrap().0).kind(), kind::APPROVAL_DENIED);
+        assert!(fx.bridge.respond_approval(&p1.id, false));
+        assert_eq!(run_err(t1.await.unwrap().0).kind(), kind::APPROVAL_DENIED);
+    }
+
+    #[tokio::test]
+    async fn 每个客户端每分钟最多_30_次() {
+        let (mut fx, mut c) = run_fx().await;
+        for i in 0..RATE_PER_MIN {
+            let e = run_err(c.call(M_COMMAND_RUN, json!({"session": "nope", "command": "ls"})).await);
+            assert_eq!(e.kind(), kind::SESSION_NOT_FOUND, "第 {i} 次");
+        }
+        let e = run_err(c.call(M_COMMAND_RUN, json!({"session": "s1", "command": "ls"})).await);
+        assert_eq!(e.kind(), kind::RATE_LIMITED);
+        // 另一个客户端不受影响
+        let (mut c2, _) = authed(&mut fx).await;
+        let e = run_err(c2.call(M_COMMAND_RUN, json!({"session": "nope", "command": "ls"})).await);
+        assert_eq!(e.kind(), kind::SESSION_NOT_FOUND);
     }
 }

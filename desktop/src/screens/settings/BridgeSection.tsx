@@ -4,7 +4,7 @@ import { Badge, Button, Segmented, Switch } from "@/components/ui";
 import { confirmAction } from "@/lib/dialog";
 import type { BridgeActivity, BridgeClient, BridgeStatus } from "@/types";
 
-const ACTION_LABEL: Record<string, string> = { screen_read: "读屏", screen_denied: "拒绝读屏", command_run: "只读执行" };
+const ACTION_LABEL: Record<string, string> = { screen_read: "读屏", screen_denied: "拒绝读屏", command_run: "只读执行", command_approved: "批准执行", command_denied: "拒绝执行" };
 const ACTIVITY_SHOWN = 20;
 
 function when(iso: string | null): string {

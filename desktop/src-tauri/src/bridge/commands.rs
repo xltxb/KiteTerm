@@ -3,11 +3,11 @@
 use std::sync::Arc;
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use super::activity::{self, Activity};
 use super::screen::{self, ConsentPrompt, ScreenPolicy, ScreenRequest, Snapshot};
-use super::server::{IdleRequest, PairPrompt, Ui};
+use super::server::{ApprovalPrompt, IdleRequest, PairPrompt, Ui};
 use super::{store, BridgeService, BridgeStatus};
 use crate::error::Result;
 
@@ -19,6 +19,9 @@ pub const EV_SCREEN_CONSENT: &str = "bridge://screen-consent";
 pub const EV_SCREEN_CONSENT_CLOSED: &str = "bridge://screen-consent-closed";
 pub const EV_ACTIVITY_CHANGED: &str = "bridge://activity-changed";
 pub const EV_IDLE_CHECK: &str = "bridge://idle-check";
+pub const EV_APPROVAL_REQUEST: &str = "bridge://approval-request";
+pub const EV_APPROVAL_CLOSED: &str = "bridge://approval-closed";
+pub const EV_TERMINAL_STALE: &str = "bridge://terminal-stale";
 
 pub struct TauriUi(pub AppHandle);
 
@@ -46,6 +49,19 @@ impl Ui for TauriUi {
     }
     fn idle_check(&self, r: &IdleRequest) {
         let _ = self.0.emit(EV_IDLE_CHECK, r);
+    }
+    fn approval_request(&self, p: &ApprovalPrompt) {
+        let _ = self.0.emit(EV_APPROVAL_REQUEST, p);
+        // 用户的注意力多半在另一个终端里:窗口在后台时请求注意(不做通知里直接批准 —— 看不到完整命令)
+        if let Some(w) = self.0.webview_windows().values().next() {
+            let _ = w.request_user_attention(Some(tauri::UserAttentionType::Critical));
+        }
+    }
+    fn approval_closed(&self, id: &str) {
+        let _ = self.0.emit(EV_APPROVAL_CLOSED, id);
+    }
+    fn terminal_stale(&self, session_id: &str) {
+        let _ = self.0.emit(EV_TERMINAL_STALE, session_id);
     }
 }
 
@@ -119,6 +135,12 @@ pub fn bridge_activity(svc: Svc<'_>) -> Result<Vec<Activity>> {
 #[tauri::command]
 pub fn bridge_idle_reply(svc: Svc<'_>, req_id: String, error: Option<String>) -> bool {
     svc.bridge().idle_reply(&req_id, error.map_or(Ok(()), Err))
+}
+
+/// 用户在审批弹窗里点了批准 / 拒绝。入参只有审批 id:执行的是后端登记时的命令原文
+#[tauri::command]
+pub fn bridge_approval_respond(svc: Svc<'_>, id: String, approve: bool) -> bool {
+    svc.bridge().respond_approval(&id, approve)
 }
 
 /// AI 分步任务开始 / 结束占用某会话:占用期间外部命令一律 `SESSION_BUSY`
