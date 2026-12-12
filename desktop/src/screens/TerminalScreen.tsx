@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   AlignLeft,
   Circle,
+  Eye,
   FileUp,
   Lock,
   MessageCircleQuestion,
@@ -27,6 +28,7 @@ import { useAiStore } from "@/stores/ai";
 import { useAiFeature } from "@/stores/features";
 import { getTerminalContext, useSessionStore } from "@/stores/session";
 import { useUiStore } from "@/stores/ui";
+import { useBridgeReadStore } from "@/stores/bridgeRead";
 
 /** 标签上的连接状态点 */
 function stateDot(state: string): string {
@@ -60,6 +62,7 @@ export function TerminalScreen() {
   const clearErrorHint = useSessionStore((s) => s.clearErrorHint);
   const setDiagnoseEnabled = useSessionStore((s) => s.setDiagnoseEnabled);
   // 输入镜像的接收方:所有已连接的 SSH 会话(与 lib/broadcast 的口径一致)
+  const reading = useBridgeReadStore((s) => s.reading);
   const mirrorIds = mirror ? sessions.filter((s) => s.kind === "ssh" && s.state === "connected").map((s) => s.id) : [];
 
   // 设置开关同步给终端输入拦截逻辑(白话直连属于「AI 生成命令」子功能)
@@ -143,6 +146,11 @@ export function TerminalScreen() {
           >
             <span className={stateDot(s.state)} />
             {s.hostName}
+            {reading[s.id] && (
+              <span className="row t-accent" title="外部工具刚读取了这个会话的屏幕">
+                <Eye size={12} />
+              </span>
+            )}
             <X
               size={12}
               style={{ opacity: 0.6 }}

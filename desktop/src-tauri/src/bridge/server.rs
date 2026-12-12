@@ -12,7 +12,7 @@ use kite_bridge_proto::endpoint::{Io, Listener, Peer};
 use kite_bridge_proto::frame::{read_frame, write_frame, MAX_FRAME};
 use kite_bridge_proto::msg::{
     self, kind, HelloParams, HelloResult, HostView, HostsListParams, HostsListResult, PairRequestParams, PairRequestResult,
-    PairWaitResult, Request, Response, RpcError, SessionView, SessionsListResult,
+    PairWaitResult, Request, Response, RpcError, ScreenReadParams, ScreenReadResult, SessionView, SessionsListResult,
 };
 use kite_bridge_proto::PROTOCOL;
 use serde::Serialize;
@@ -21,6 +21,8 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::pairing::{self, BeginError, PairGate};
+use super::activity;
+use super::screen::{self, ConsentPrompt, ScreenPolicy, ScreenRequest, Screens, Snapshot};
 use super::store;
 use crate::db::Db;
 use crate::error::Result;
@@ -49,6 +51,29 @@ pub trait Ui: Send + Sync + 'static {
     fn pair_prompt(&self, p: &PairPrompt);
     fn pair_closed(&self, id: &str);
     fn clients_changed(&self);
+    /// 请前端回传某个会话的屏幕(前端调 `Bridge::screen_reply`)
+    fn screen_request(&self, _r: &ScreenRequest) {}
+    /// 请用户确认读屏
+    fn screen_consent(&self, _p: &ConsentPrompt) {}
+    /// 读屏许可弹窗已失效(超时 / 客户端离开)
+    fn screen_consent_closed(&self, _id: &str) {}
+    fn activity_changed(&self) {}
+}
+
+/// 各类等待的上限
+#[derive(Debug, Clone, Copy)]
+pub struct Timeouts {
+    pub pair: Duration,
+    /// 等前端回传屏幕
+    pub screen: Duration,
+    /// 等用户确认读屏
+    pub consent: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self { pair: pairing::PAIR_TIMEOUT, screen: Duration::from_secs(2), consent: Duration::from_secs(60) }
+    }
 }
 
 /// 会话来源(Tauri 里是 `ssh::SessionManager`;测试里是假的)
@@ -69,7 +94,8 @@ pub struct Bridge {
     /// 前端上报的当前活动标签
     active: Mutex<Option<String>>,
     version: String,
-    pair_timeout: Duration,
+    t: Timeouts,
+    pub(crate) screens: Screens,
     gate: Mutex<PairGate>,
     waiters: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     /// 在线连接:客户端 id → 各连接的取消令牌
@@ -78,15 +104,15 @@ pub struct Bridge {
 
 impl Bridge {
     pub fn new(db: Arc<Db>, ui: Arc<dyn Ui>, sessions: Arc<dyn SessionSource>, version: &str) -> Arc<Self> {
-        Self::with_timeout(db, ui, sessions, version, pairing::PAIR_TIMEOUT)
+        Self::with_timeouts(db, ui, sessions, version, Timeouts::default())
     }
 
-    pub(crate) fn with_timeout(
+    pub(crate) fn with_timeouts(
         db: Arc<Db>,
         ui: Arc<dyn Ui>,
         sessions: Arc<dyn SessionSource>,
         version: &str,
-        pair_timeout: Duration,
+        t: Timeouts,
     ) -> Arc<Self> {
         Arc::new(Self {
             db,
@@ -94,7 +120,8 @@ impl Bridge {
             sessions,
             active: Mutex::new(None),
             version: version.to_string(),
-            pair_timeout,
+            t,
+            screens: Screens::default(),
             gate: Mutex::new(PairGate::default()),
             waiters: Mutex::new(HashMap::new()),
             conns: Mutex::new(HashMap::new()),
@@ -126,6 +153,24 @@ impl Bridge {
         }
         self.ui.clients_changed();
         Ok(())
+    }
+
+    /// 前端回传屏幕;`req_id` 不是挂起中的请求(已超时等)时返回 false
+    pub fn screen_reply(&self, req_id: &str, r: std::result::Result<Snapshot, String>) -> bool {
+        match self.screens.pending.lock().unwrap().remove(req_id) {
+            Some(tx) => tx.send(r).is_ok(),
+            None => false,
+        }
+    }
+
+    /// 用户在读屏许可弹窗里点了允许/拒绝;`id` 不是当前弹窗时返回 false
+    pub fn respond_screen_consent(&self, id: &str, allow: bool) -> bool {
+        let mut slot = self.screens.consent.lock().unwrap();
+        if slot.as_ref().map(|(i, _)| i.as_str()) != Some(id) {
+            return false;
+        }
+        let (_, tx) = slot.take().unwrap();
+        tx.send(allow).is_ok()
     }
 
     /// 前端切换标签时上报当前活动会话
@@ -245,7 +290,7 @@ impl Bridge {
                 let (resp, close) = if !self.allowed() {
                     (Response::err(req.id, RpcError::new(kind::BRIDGE_DISABLED, DISABLED_MSG)), true)
                 } else {
-                    self.dispatch(&req)
+                    self.dispatch(&client, &req, &mut r, &tok).await
                 };
                 if write_frame(&mut w, &resp).await.is_err() || close {
                     break;
@@ -257,9 +302,16 @@ impl Bridge {
     }
 
     /// 已握手连接上的业务请求;返回响应与是否随后断开
-    fn dispatch(&self, req: &Request) -> (Response, bool) {
+    async fn dispatch(
+        &self,
+        client: &store::BridgeClient,
+        req: &Request,
+        r: &mut Reader,
+        tok: &CancellationToken,
+    ) -> (Response, bool) {
         let r = match req.method.as_str() {
             msg::M_PING => Ok(serde_json::json!("pong")),
+            msg::M_SCREEN_READ => self.read_screen(client, req, r, tok).await,
             msg::M_HOSTS_LIST => self.list_hosts(req),
             msg::M_SESSIONS_LIST => Ok(json(&self.list_sessions())),
             msg::M_HELLO => {
@@ -320,6 +372,177 @@ impl Bridge {
         Ok(json(&HostsListResult { hosts }))
     }
 
+    /// 按会话 id、主机名(不区分大小写)或主机 id 找会话。按主机找时只认恰好一个已连接会话 —— 不猜。
+    fn resolve_session(&self, all: &[SessionInfo], q: &str) -> std::result::Result<SessionInfo, RpcError> {
+        let q = q.trim();
+        if q.is_empty() {
+            return Err(RpcError::new(kind::BAD_REQUEST, "需要指定会话 id 或主机名"));
+        }
+        if let Some(s) = all.iter().find(|s| s.id == q) {
+            return Ok(s.clone());
+        }
+        let ql = q.to_lowercase();
+        let on_host: Vec<&SessionInfo> = all.iter().filter(|s| s.host_id == q || s.host_name.to_lowercase() == ql).collect();
+        let mut connected: Vec<&SessionInfo> = on_host.iter().copied().filter(|s| s.state == "connected").collect();
+        connected.sort_by(|a, b| a.id.cmp(&b.id));
+        match connected.as_slice() {
+            [one] => Ok((*one).clone()),
+            [] => {
+                let known = !on_host.is_empty()
+                    || self.db.list_hosts().is_ok_and(|hs| hs.iter().any(|h| h.id == q || h.name.to_lowercase() == ql));
+                Err(RpcError::new(
+                    kind::SESSION_NOT_FOUND,
+                    if known {
+                        format!("主机「{q}」没有已连接的会话,请先在 KiteTerm 中连接该主机")
+                    } else {
+                        format!("找不到会话或主机「{q}」,可用 kite sessions 查看已打开的会话")
+                    },
+                ))
+            }
+            many => {
+                let ids: Vec<String> = many.iter().map(|s| s.id.clone()).collect();
+                Err(RpcError::new(
+                    kind::SESSION_AMBIGUOUS,
+                    format!("主机「{q}」有多个已连接的会话,请用会话 id 指定:{}", ids.join("、")),
+                )
+                .with_candidates(ids))
+            }
+        }
+    }
+
+    /// `screen.read`:许可 → 向前端要屏幕 → 截到请求的行数 → 脱敏 → 记日志
+    async fn read_screen(
+        &self,
+        client: &store::BridgeClient,
+        req: &Request,
+        r: &mut Reader,
+        tok: &CancellationToken,
+    ) -> std::result::Result<serde_json::Value, RpcError> {
+        let p: ScreenReadParams = params(req)?;
+        let all = self.ssh_sessions();
+        // 会话断开或关闭后许可作废(同 id 重连也要重新确认)
+        {
+            let live: std::collections::HashSet<&str> =
+                all.iter().filter(|s| s.state == "connected").map(|s| s.id.as_str()).collect();
+            self.screens.grants.lock().unwrap().retain(|(_, sid)| live.contains(sid.as_str()));
+        }
+        let s = self.resolve_session(&all, &p.session)?;
+        let scrollback = p.scrollback.unwrap_or(0).min(screen::MAX_SCROLLBACK);
+        let entry = |action: &'static str, detail: &str| {
+            let _ = activity::log(
+                &self.db,
+                &activity::Entry {
+                    client_id: &client.id,
+                    client_name: &client.name,
+                    session_id: &s.id,
+                    host_name: &s.host_name,
+                    action,
+                    detail,
+                },
+            );
+            self.ui.activity_changed();
+        };
+
+        let key = (client.id.clone(), s.id.clone());
+        let granted = screen::policy(&self.db) == ScreenPolicy::Always || self.screens.grants.lock().unwrap().contains(&key);
+        if !granted {
+            let denied = |m: &str| RpcError::new(kind::SCREEN_DENIED, m);
+            match self.ask_consent(client, &s, r, tok).await {
+                Consent::Allowed => {
+                    self.screens.grants.lock().unwrap().insert(key);
+                }
+                Consent::Denied => {
+                    entry(activity::ACT_SCREEN_DENIED, "");
+                    return Err(denied("用户拒绝了读屏"));
+                }
+                Consent::Timeout => return Err(denied("没有在 KiteTerm 中确认读屏,已取消")),
+                Consent::Busy => return Err(denied("另一个读屏请求正在等待确认,请稍后再试")),
+                Consent::Gone => return Err(denied("连接已断开")),
+            }
+        }
+
+        let req_id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
+        self.screens.pending.lock().unwrap().insert(req_id.clone(), tx);
+        self.ui.screen_request(&ScreenRequest { req_id: req_id.clone(), session_id: s.id.clone(), scrollback });
+        let got = tokio::select! {
+            v = rx => v.ok(),
+            _ = tokio::time::sleep(self.t.screen) => None,
+            _ = tok.cancelled() => None,
+        };
+        self.screens.pending.lock().unwrap().remove(&req_id);
+        let snap = match got {
+            Some(Ok(snap)) => snap,
+            Some(Err(m)) => return Err(RpcError::new(kind::SCREEN_UNAVAILABLE, format!("KiteTerm 读取屏幕失败:{m}"))),
+            None => return Err(RpcError::new(kind::SCREEN_UNAVAILABLE, "KiteTerm 窗口没有及时回传屏幕,请确认应用没有卡住")),
+        };
+
+        let mut lines = snap.lines;
+        let keep = snap.rows as usize + scrollback as usize;
+        if lines.len() > keep {
+            lines.drain(..lines.len() - keep);
+        }
+        let (lines, redacted) = screen::redact(lines);
+        let mut detail = if scrollback > 0 { format!("可见区 + 回滚 {scrollback} 行") } else { "可见区".to_string() };
+        if redacted > 0 {
+            detail.push_str(&format!(",已隐藏 {redacted} 行"));
+        }
+        entry(activity::ACT_SCREEN_READ, &detail);
+        Ok(json(&ScreenReadResult {
+            session: s.id,
+            host: s.host_name,
+            cols: snap.cols,
+            rows: snap.rows,
+            alternate: snap.alternate,
+            cursor: snap.cursor,
+            lines,
+            redacted,
+        }))
+    }
+
+    /// 弹读屏许可;同时只允许一个
+    async fn ask_consent(&self, client: &store::BridgeClient, s: &SessionInfo, r: &mut Reader, tok: &CancellationToken) -> Consent {
+        let id = uuid::Uuid::new_v4().to_string();
+        let (tx, mut rx) = oneshot::channel();
+        {
+            let mut slot = self.screens.consent.lock().unwrap();
+            if slot.is_some() {
+                return Consent::Busy;
+            }
+            *slot = Some((id.clone(), tx));
+        }
+        self.ui.screen_consent(&ConsentPrompt {
+            id: id.clone(),
+            client_name: client.name.clone(),
+            session_id: s.id.clone(),
+            host_name: s.host_name.clone(),
+        });
+        let out = tokio::select! {
+            d = &mut rx => if d.unwrap_or(false) { Consent::Allowed } else { Consent::Denied },
+            _ = tokio::time::sleep(self.t.consent) => Consent::Timeout,
+            _ = tok.cancelled() => Consent::Gone,
+            _ = client_gone(r) => Consent::Gone,
+        };
+        if matches!(out, Consent::Allowed | Consent::Denied) {
+            return out;
+        }
+        let mut slot = self.screens.consent.lock().unwrap();
+        if slot.as_ref().map(|(i, _)| i.as_str()) == Some(id.as_str()) {
+            *slot = None;
+            drop(slot);
+            self.ui.screen_consent_closed(&id);
+            out
+        } else {
+            // 用户恰好在到期的同时点了:以用户的决定为准
+            drop(slot);
+            match rx.try_recv() {
+                Ok(true) if matches!(out, Consent::Timeout) => Consent::Allowed,
+                Ok(false) => Consent::Denied,
+                _ => out,
+            }
+        }
+    }
+
     fn list_sessions(&self) -> SessionsListResult {
         let active = self.active.lock().unwrap().clone();
         let mut sessions: Vec<SessionView> = self
@@ -354,7 +577,7 @@ impl Bridge {
         }
         let name = pairing::sanitize_name(&p.name);
         let id = uuid::Uuid::new_v4().to_string();
-        let begun = self.gate.lock().unwrap().begin(Instant::now(), id.clone(), name.clone(), pairing::new_code(), self.pair_timeout);
+        let begun = self.gate.lock().unwrap().begin(Instant::now(), id.clone(), name.clone(), pairing::new_code(), self.t.pair);
         let pending = match begun {
             Ok(p) => p,
             Err(BeginError::Busy) => {
@@ -463,6 +686,24 @@ enum Outcome {
 type Reader = BufReader<ReadHalf<Box<dyn Io>>>;
 type Writer = WriteHalf<Box<dyn Io>>;
 
+enum Consent {
+    Allowed,
+    Denied,
+    Timeout,
+    Busy,
+    Gone,
+}
+
+/// 客户端断开时返回;等待期间收到数据(客户端不该发)就一直挂着,留给之后的读循环处理
+async fn client_gone(r: &mut Reader) {
+    use tokio::io::AsyncBufReadExt;
+    if let Ok(b) = r.fill_buf().await {
+        if !b.is_empty() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 fn params<T: serde::de::DeserializeOwned>(req: &Request) -> std::result::Result<T, RpcError> {
     serde_json::from_value(req.params.clone()).map_err(|e| RpcError::new(kind::BAD_REQUEST, format!("参数不合法: {e}")))
 }
@@ -511,6 +752,10 @@ mod tests {
         Prompt(PairPrompt),
         Closed(String),
         Changed,
+        Screen(ScreenRequest),
+        Consent(ConsentPrompt),
+        ConsentClosed(String),
+        Activity,
     }
     struct TestUi(mpsc::UnboundedSender<Ev>);
     impl Ui for TestUi {
@@ -522,6 +767,18 @@ mod tests {
         }
         fn clients_changed(&self) {
             let _ = self.0.send(Ev::Changed);
+        }
+        fn screen_request(&self, r: &ScreenRequest) {
+            let _ = self.0.send(Ev::Screen(r.clone()));
+        }
+        fn screen_consent(&self, p: &ConsentPrompt) {
+            let _ = self.0.send(Ev::Consent(p.clone()));
+        }
+        fn screen_consent_closed(&self, id: &str) {
+            let _ = self.0.send(Ev::ConsentClosed(id.into()));
+        }
+        fn activity_changed(&self) {
+            let _ = self.0.send(Ev::Activity);
         }
     }
 
@@ -567,11 +824,14 @@ mod tests {
     }
     impl Fx {
         async fn new(timeout: Duration) -> Fx {
+            Fx::with(Timeouts { pair: timeout, screen: Duration::from_millis(500), consent: Duration::from_secs(3) }).await
+        }
+        async fn with(t: Timeouts) -> Fx {
             let dir = temp_dir("bridge-srv");
             let db = Arc::new(Db::open(dir.join("data")).unwrap());
             let (tx, ev) = mpsc::unbounded_channel();
             let sessions = Arc::new(FakeSessions::default());
-            let bridge = Bridge::with_timeout(db.clone(), Arc::new(TestUi(tx)), sessions.clone(), "9.9.9", timeout);
+            let bridge = Bridge::with_timeouts(db.clone(), Arc::new(TestUi(tx)), sessions.clone(), "9.9.9", t);
             let sock = dir.join("b").join("kite.sock");
             let l = bind(&sock).await.unwrap();
             let stop = CancellationToken::new();
@@ -582,6 +842,33 @@ mod tests {
             let io = connect(&self.sock).await.unwrap();
             let (r, w) = tokio::io::split(io);
             C { r: BufReader::new(r), w, id: 0 }
+        }
+        /// 下一个读屏相关事件(跳过 Changed / Activity)
+        async fn next_screen_ev(&mut self) -> Ev {
+            loop {
+                match tokio::time::timeout(Duration::from_secs(2), self.ev.recv()).await.expect("等事件超时").unwrap() {
+                    Ev::Changed | Ev::Activity => continue,
+                    e => return e,
+                }
+            }
+        }
+        async fn screen_req(&mut self) -> ScreenRequest {
+            match self.next_screen_ev().await {
+                Ev::Screen(r) => r,
+                e => panic!("期望读屏请求,得到 {e:?}"),
+            }
+        }
+        async fn consent(&mut self) -> ConsentPrompt {
+            match self.next_screen_ev().await {
+                Ev::Consent(p) => p,
+                e => panic!("期望读屏许可弹窗,得到 {e:?}"),
+            }
+        }
+        /// 回答下一个读屏请求
+        async fn answer(&mut self, snap: Snapshot) -> ScreenRequest {
+            let r = self.screen_req().await;
+            assert!(self.bridge.screen_reply(&r.req_id, Ok(snap)));
+            r
         }
         /// 下一个弹窗事件(跳过 Changed)
         async fn prompt(&mut self) -> PairPrompt {
@@ -1151,5 +1438,328 @@ mod tests {
         let (code, _, err) = cli(&fx, &store, &["hosts"]).await;
         assert_eq!(code, kite_cli::exit::UNAVAILABLE);
         assert!(err.contains("管理员"), "{err}");
+    }
+
+    // ---- #81:读屏 ----
+
+    use super::super::activity;
+    use super::super::screen::{self as scr, ScreenPolicy};
+
+    fn snap(lines: &[&str]) -> Snapshot {
+        Snapshot {
+            cols: 80,
+            rows: lines.len() as u16,
+            alternate: false,
+            cursor: ScreenCursor { row: lines.len().saturating_sub(1) as u16, col: 2 },
+            lines: lines.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// 发 screen.read,不等结果(连接交给后台任务,结束时还回来)
+    fn read_bg(mut c: C, params: Value) -> tokio::task::JoinHandle<(Option<Response>, C)> {
+        tokio::spawn(async move {
+            let r = c.call(M_SCREEN_READ, params).await;
+            (r, c)
+        })
+    }
+
+    fn result(r: Option<Response>) -> ScreenReadResult {
+        serde_json::from_value(r.expect("应有响应").into_result().expect("应成功")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn 读屏_首次确认后返回屏幕_同会话再读不再询问_活动日志有记录() {
+        let mut fx = Fx::new(T).await;
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
+        let (c, _) = authed(&mut fx).await;
+        let task = read_bg(c, json!({"session": "s1"}));
+        let p = fx.consent().await;
+        assert_eq!((p.client_name.as_str(), p.session_id.as_str(), p.host_name.as_str()), ("工具", "s1", "名-h1"));
+        assert!(fx.bridge.respond_screen_consent(&p.id, true));
+        let r = fx.answer(snap(&["$ uptime", " 10:00 up 3 days", "$ "])).await;
+        assert_eq!((r.session_id.as_str(), r.scrollback), ("s1", 0));
+        let (resp, c) = task.await.unwrap();
+        let res = result(resp);
+        assert_eq!((res.session.as_str(), res.host.as_str(), res.cols, res.rows), ("s1", "名-h1", 80, 3));
+        assert_eq!(res.lines, vec!["$ uptime", " 10:00 up 3 days", "$ "]);
+        assert_eq!((res.alternate, res.cursor, res.redacted), (false, ScreenCursor { row: 2, col: 2 }, 0));
+        assert!(!fx.bridge.respond_screen_consent(&p.id, true), "弹窗已处理过");
+
+        // 同一客户端、同一会话:不再询问;备用缓冲标记原样带回
+        let task = read_bg(c, json!({"session": "s1"}));
+        let mut vim = snap(&["~", "~", "\"a.txt\" 2L"]);
+        vim.alternate = true;
+        fx.answer(vim).await;
+        let (resp, _) = task.await.unwrap();
+        assert!(result(resp).alternate);
+
+        let log = activity::list(&fx.db).unwrap();
+        assert_eq!(log.len(), 2);
+        assert!(log.iter().all(|a| a.action == activity::ACT_SCREEN_READ
+            && a.client_name == "工具"
+            && a.session_id == "s1"
+            && a.host_name == "名-h1"));
+    }
+
+    #[tokio::test]
+    async fn 拒绝读屏返回_screen_denied_不向前端要屏幕_再读还会询问() {
+        let mut fx = Fx::new(T).await;
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
+        let (c, _) = authed(&mut fx).await;
+        let task = read_bg(c, json!({"session": "s1"}));
+        let p = fx.consent().await;
+        assert!(fx.bridge.respond_screen_consent(&p.id, false));
+        let (resp, c) = task.await.unwrap();
+        assert_eq!(err_kind(resp), kind::SCREEN_DENIED);
+        let log = activity::list(&fx.db).unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].action, activity::ACT_SCREEN_DENIED);
+
+        let task = read_bg(c, json!({"session": "s1"}));
+        let p = fx.consent().await;
+        fx.bridge.respond_screen_consent(&p.id, false);
+        assert_eq!(err_kind(task.await.unwrap().0), kind::SCREEN_DENIED);
+    }
+
+    #[tokio::test]
+    async fn 无人确认到期返回_screen_denied_并关闭弹窗() {
+        let mut fx = Fx::with(Timeouts { pair: T, screen: Duration::from_millis(500), consent: Duration::from_millis(300) }).await;
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
+        let (c, _) = authed(&mut fx).await;
+        let task = read_bg(c, json!({"session": "s1"}));
+        let p = fx.consent().await;
+        match fx.next_screen_ev().await {
+            Ev::ConsentClosed(id) => assert_eq!(id, p.id),
+            e => panic!("期望弹窗关闭,得到 {e:?}"),
+        }
+        let (resp, _) = task.await.unwrap();
+        let e = resp.unwrap().into_result().unwrap_err();
+        assert_eq!(e.kind(), kind::SCREEN_DENIED);
+        assert!(e.message.contains("确认"), "{}", e.message);
+        assert!(!fx.bridge.respond_screen_consent(&p.id, true), "到期后再点无效");
+    }
+
+    #[tokio::test]
+    async fn 等待读屏确认时客户端断开_弹窗关闭() {
+        let mut fx = Fx::new(T).await;
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
+        let (mut c, _) = authed(&mut fx).await;
+        c.id += 1;
+        write_frame(&mut c.w, &Request::new(c.id, M_SCREEN_READ, json!({"session": "s1"}))).await.unwrap();
+        let p = fx.consent().await;
+        drop(c);
+        match fx.next_screen_ev().await {
+            Ev::ConsentClosed(id) => assert_eq!(id, p.id),
+            e => panic!("期望弹窗关闭,得到 {e:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn 同时只有一个读屏许可弹窗() {
+        let mut fx = Fx::new(T).await;
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
+        let (a, _) = authed(&mut fx).await;
+        let (mut b, _) = authed(&mut fx).await;
+        let task = read_bg(a, json!({"session": "s1"}));
+        let p = fx.consent().await;
+        let e = b.call(M_SCREEN_READ, json!({"session": "s1"})).await.unwrap().into_result().unwrap_err();
+        assert_eq!(e.kind(), kind::SCREEN_DENIED);
+        assert!(e.message.contains("等待确认"), "{}", e.message);
+        fx.bridge.respond_screen_consent(&p.id, false);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn 许可按客户端与会话分别生效_会话断开或关闭后失效() {
+        let mut fx = Fx::new(T).await;
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected"), sess("s2", "h2", "ssh", "connected")]);
+        let (a, _) = authed(&mut fx).await;
+        let (b, _) = authed(&mut fx).await;
+
+        let task = read_bg(a, json!({"session": "s1"}));
+        let p = fx.consent().await;
+        fx.bridge.respond_screen_consent(&p.id, true);
+        fx.answer(snap(&["x"])).await;
+        let (_, a) = task.await.unwrap();
+
+        // 另一个客户端读同一会话:要确认
+        let task = read_bg(b, json!({"session": "s1"}));
+        let p = fx.consent().await;
+        fx.bridge.respond_screen_consent(&p.id, false);
+        let (_, _b) = task.await.unwrap();
+        // 同一客户端读另一个会话:要确认
+        let task = read_bg(a, json!({"session": "s2"}));
+        let p = fx.consent().await;
+        fx.bridge.respond_screen_consent(&p.id, false);
+        let (_, a) = task.await.unwrap();
+
+        // s1 断开后(同 id 重连也一样)要重新确认
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "disconnected")]);
+        let task = read_bg(a, json!({"session": "s1"}));
+        let p = fx.consent().await;
+        fx.bridge.respond_screen_consent(&p.id, true);
+        fx.answer(snap(&["x"])).await;
+        let (_, a) = task.await.unwrap();
+        // 关闭后读不到;重新打开同 id 的会话也要重新确认
+        fx.sessions.set(vec![]);
+        let (r, a) = read_bg(a, json!({"session": "s1"})).await.unwrap();
+        assert_eq!(err_kind(r), kind::SESSION_NOT_FOUND);
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
+        let task = read_bg(a, json!({"session": "s1"}));
+        let p = fx.consent().await;
+        fx.bridge.respond_screen_consent(&p.id, false);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn 始终允许时不询问() {
+        let mut fx = Fx::new(T).await;
+        scr::set_policy(&fx.db, ScreenPolicy::Always).unwrap();
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
+        let (c, _) = authed(&mut fx).await;
+        let task = read_bg(c, json!({"session": "s1"}));
+        fx.answer(snap(&["hi"])).await;
+        assert_eq!(result(task.await.unwrap().0).lines, vec!["hi"]);
+    }
+
+    #[tokio::test]
+    async fn 前端不响应时超时返回_screen_unavailable_前端报错也一样() {
+        let mut fx = Fx::with(Timeouts { pair: T, screen: Duration::from_millis(200), consent: Duration::from_secs(3) }).await;
+        scr::set_policy(&fx.db, ScreenPolicy::Always).unwrap();
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
+        let (c, _) = authed(&mut fx).await;
+        let started = std::time::Instant::now();
+        let task = read_bg(c, json!({"session": "s1"}));
+        let r = fx.screen_req().await;
+        let (resp, c) = task.await.unwrap();
+        assert_eq!(err_kind(resp), kind::SCREEN_UNAVAILABLE);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(fx.bridge.screens.pending.lock().unwrap().is_empty(), "超时后不留下等待项");
+        assert!(!fx.bridge.screen_reply(&r.req_id, Ok(snap(&["late"]))), "超时后回传无效");
+
+        let task = read_bg(c, json!({"session": "s1"}));
+        let r = fx.screen_req().await;
+        assert!(fx.bridge.screen_reply(&r.req_id, Err("会话的终端不存在".into())));
+        let e = task.await.unwrap().0.unwrap().into_result().unwrap_err();
+        assert_eq!(e.kind(), kind::SCREEN_UNAVAILABLE);
+        assert!(e.message.contains("会话的终端不存在"), "{}", e.message);
+        assert!(activity::list(&fx.db).unwrap().is_empty(), "没读到就不记读屏");
+    }
+
+    #[tokio::test]
+    async fn 回滚行数有上限_多给的行被截掉() {
+        let mut fx = Fx::new(T).await;
+        scr::set_policy(&fx.db, ScreenPolicy::Always).unwrap();
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
+        let (c, _) = authed(&mut fx).await;
+        let task = read_bg(c, json!({"session": "s1", "scrollback": 5000}));
+        assert_eq!(fx.answer(snap(&["a"])).await.scrollback, scr::MAX_SCROLLBACK);
+        let (_, c) = task.await.unwrap();
+
+        let task = read_bg(c, json!({"session": "s1", "scrollback": 1}));
+        let mut s = snap(&["h1", "h2", "h3", "v1", "v2"]);
+        s.rows = 2;
+        fx.answer(s).await;
+        assert_eq!(result(task.await.unwrap().0).lines, vec!["h3", "v1", "v2"], "只留 rows + scrollback 行");
+    }
+
+    #[tokio::test]
+    async fn 私钥块被替换_计入_redacted_日志里写明() {
+        let mut fx = Fx::new(T).await;
+        scr::set_policy(&fx.db, ScreenPolicy::Always).unwrap();
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
+        let (c, _) = authed(&mut fx).await;
+        let task = read_bg(c, json!({"session": "s1"}));
+        fx.answer(snap(&["$ cat k", "-----BEGIN RSA PRIVATE KEY-----", "MIIEowIBAAKCAQEA", "-----END RSA PRIVATE KEY-----"]))
+            .await;
+        let res = result(task.await.unwrap().0);
+        assert_eq!(res.lines, vec!["$ cat k", scr::HIDDEN, scr::HIDDEN, scr::HIDDEN]);
+        assert_eq!(res.redacted, 3);
+        assert!(!serde_json::to_string(&res).unwrap().contains("MIIE"));
+        assert!(activity::list(&fx.db).unwrap()[0].detail.contains("隐藏 3 行"));
+    }
+
+    #[tokio::test]
+    async fn 会话按_id_或主机名或主机_id_选择_不猜() {
+        let mut fx = Fx::new(T).await;
+        scr::set_policy(&fx.db, ScreenPolicy::Always).unwrap();
+        fx.sessions.set(vec![
+            sess("s1", "h1", "ssh", "connected"),
+            sess("s3", "h3", "ssh", "connected"),
+            sess("s4", "h3", "ssh", "connected"),
+            sess("s5", "h5", "ssh", "disconnected"),
+            sess("l1", "h1", "local", "connected"),
+        ]);
+        let (mut c, _) = authed(&mut fx).await;
+        // 主机名(不区分大小写)/ 主机 id:恰好一个已连接会话
+        for q in ["名-H1", "h1"] {
+            let task = read_bg(c, json!({ "session": q }));
+            assert_eq!(fx.answer(snap(&["x"])).await.session_id, "s1", "{q}");
+            let (resp, c2) = task.await.unwrap();
+            assert_eq!(result(resp).session, "s1");
+            c = c2;
+        }
+        let e = c.call(M_SCREEN_READ, json!({"session": "名-h3"})).await.unwrap().into_result().unwrap_err();
+        assert_eq!(e.kind(), kind::SESSION_AMBIGUOUS);
+        assert_eq!(e.data.candidates, vec!["s3", "s4"]);
+        let e = c.call(M_SCREEN_READ, json!({"session": "h5"})).await.unwrap().into_result().unwrap_err();
+        assert_eq!(e.kind(), kind::SESSION_NOT_FOUND);
+        assert!(e.message.contains("请先在 KiteTerm 中连接"), "{}", e.message);
+        assert_eq!(err_kind(c.call(M_SCREEN_READ, json!({"session": "nope"})).await), kind::SESSION_NOT_FOUND);
+        assert_eq!(err_kind(c.call(M_SCREEN_READ, json!({"session": "l1"})).await), kind::SESSION_NOT_FOUND, "本地终端不对外");
+        assert_eq!(err_kind(c.call(M_SCREEN_READ, json!({"session": " "})).await), kind::BAD_REQUEST);
+        assert_eq!(err_kind(c.call(M_SCREEN_READ, json!({})).await), kind::BAD_REQUEST);
+        // 按 id 可以读已断开的会话(屏幕还在)
+        let task = read_bg(c, json!({"session": "s5"}));
+        assert_eq!(fx.answer(snap(&["x"])).await.session_id, "s5");
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn 命令行_screen() {
+        let mut fx = Fx::new(T).await;
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected"), sess("s3", "h3", "ssh", "connected"), sess("s4", "h3", "ssh", "connected")]);
+        let store = temp_dir("bridge-cli-store");
+        let (tok, _) = fx.pair("Codex").await;
+        kite_cli::TokenStore::file(store.clone()).set("default", &tok).unwrap();
+        let sock = fx.sock.clone();
+        let run = |args: &'static [&'static str]| {
+            let ctx = kite_cli::Ctx { endpoint: sock.clone(), store: kite_cli::TokenStore::file(store.clone()) };
+            tokio::spawn(async move {
+                let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+                let (mut o, mut e) = (Vec::new(), Vec::new());
+                let code = kite_cli::run(&args, &ctx, &mut o, &mut e).await;
+                (code, String::from_utf8(o).unwrap(), String::from_utf8(e).unwrap())
+            })
+        };
+
+        // 拒绝:退出码 DENIED
+        let t = run(&["screen", "s1"]);
+        let p = fx.consent().await;
+        fx.bridge.respond_screen_consent(&p.id, false);
+        let (code, _, err) = t.await.unwrap();
+        assert_eq!(code, kite_cli::exit::DENIED);
+        assert!(err.contains("拒绝"), "{err}");
+
+        // 允许:打印屏幕;有隐藏时在 stderr 说明
+        let t = run(&["screen", "名-h1"]);
+        let p = fx.consent().await;
+        fx.bridge.respond_screen_consent(&p.id, true);
+        fx.answer(snap(&["$ ls", "a b", "key AKIAIOSFODNN7EXAMPLE"])).await;
+        let (code, out, err) = t.await.unwrap();
+        assert_eq!(code, kite_cli::exit::OK, "{err}");
+        assert_eq!(out, "$ ls\na b\nkey [已隐藏]\n");
+        assert!(err.contains("隐藏了 1 行"), "{err}");
+
+        let t = run(&["screen", "s1", "--json", "--scrollback", "10"]);
+        assert_eq!(fx.answer(snap(&["x"])).await.scrollback, 10);
+        let (code, out, _) = t.await.unwrap();
+        assert_eq!(code, kite_cli::exit::OK);
+        assert_eq!(serde_json::from_str::<ScreenReadResult>(&out).unwrap().lines, vec!["x"]);
+
+        // 有多个会话:列出候选
+        let (code, _, err) = run(&["screen", "名-h3"]).await.unwrap();
+        assert_eq!(code, kite_cli::exit::OTHER);
+        assert!(err.contains("s3") && err.contains("s4"), "{err}");
     }
 }

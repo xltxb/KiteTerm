@@ -150,6 +150,13 @@ impl Db {
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
                 created_at TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT
             );
+            -- 本机桥活动日志:只留最近 200 条,不存屏幕/命令输出,不进云同步
+            CREATE TABLE IF NOT EXISTS bridge_activity (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL,
+                client_id TEXT NOT NULL, client_name TEXT NOT NULL,
+                session_id TEXT NOT NULL, host_name TEXT NOT NULL,
+                action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT ''
+            );
             -- ACME 证书:domains 以 JSON 文本存取(仿 hosts.tags);account_key_enc/cert_pem/chain_pem 为敏感列
             CREATE TABLE IF NOT EXISTS certs (
                 id TEXT PRIMARY KEY, domains TEXT NOT NULL DEFAULT '[]',

@@ -87,7 +87,7 @@ desktop/                    ── 客户端(macOS / Windows 桌面端)
     src/zmodem/             内置 ZMODEM 收发(rz/sz)状态机与帧编解码,含与真实 lrzsz 的互操作测试
     src/agent.rs            AI 分步执行:命令包装与退出码哨兵、单步等待状态机、输出清理
     src/cmdguard.rs         AI 分步执行的只读判定(自动执行的安全边界)
-    src/bridge/             本机接口(kite 命令行 / MCP):监听生命周期、配对与令牌、已配对客户端表
+    src/bridge/             本机接口(kite 命令行 / MCP):监听生命周期、配对与令牌、已配对客户端表、读屏与活动日志
     crates/kite-bridge-proto/  桌面端与 kite 共用的协议:消息、分帧、端点(Unix socket / 命名管道)
     crates/kite-cli/        kite 命令行(pair / status)
     src/sftp.rs             SFTP 列目录 + 传输队列(进度事件、重试)
@@ -145,7 +145,7 @@ desktop/                    ── 客户端(macOS / Windows 桌面端)
   闸门:连续失败 2 次或满 12 步交回给你;自动执行的步骤 30 秒超时,批准的步骤不限时,在终端按 Ctrl-C 可中断。
   目前仅支持 SSH 会话,且远端登录 shell 需为 bash、zsh、sh 等 POSIX 系(起任务前会检查) ✅
 - **外部工具(本地 CLI / MCP)**(设计见 `docs/design/2026-12-11-local-cli-mcp-design.md`,分 8 步落地,
-  当前完成第 2 步:传输、配对与令牌;查看主机与会话):
+  当前完成第 3 步:传输、配对与令牌;查看主机与会话;读屏):
   - 「设置 → 外部工具」里的**总开关默认关**,打开后才监听本机接口;关闭即停止监听并断开所有连接。
   - 端点只对本机当前用户开放:macOS 为应用数据目录下 `bridge/kite.sock`(目录 0700、socket 0600,接入时再核对对端 uid);
     Windows 为命名管道,只授权当前用户、拒绝远程客户端,并防止同名管道被抢先创建。
@@ -156,7 +156,16 @@ desktop/                    ── 客户端(macOS / Windows 桌面端)
   - `kite status` 检查连接。
   - `kite hosts [查询] [--json]` 列出已保存的主机(按名称 / 地址 / 用户 / 分组 / 标签过滤),只给出认证方式(密钥或密码),
     不输出任何凭据,也不说用的是哪把钥匙;`kite sessions [--json]` 列出已打开的 SSH 会话并标出当前标签。
-    外部工具**只能使用已在 KiteTerm 里连接的 SSH 会话**,不能新开连接,本地终端会话不对外。读屏、执行命令在后续步骤加入。
+    外部工具**只能使用已在 KiteTerm 里连接的 SSH 会话**,不能新开连接,本地终端会话不对外。执行命令在后续步骤加入。
+  - `kite screen <会话或主机> [--scrollback N] [--json]` 读取会话的屏幕(可见区,可加最多 2000 行回滚),
+    与屏幕所见逐行一致;vim、top 等全屏程序读到的就是它当前画面。参数可以是会话 id,也可以是主机名 / 主机 id,
+    该主机恰好连着一个会话时直接用它,有多个时报 `SESSION_AMBIGUOUS` 并列出候选。
+  - **读屏许可**默认「每个会话首次确认」:同一工具第一次读某个会话时 KiteTerm 弹窗询问,允许后到该会话关闭或断线为止;
+    拒绝或 60 秒无人处理则返回 `SCREEN_DENIED`(退出码 5)。可在设置里改为「始终允许」。每次读屏,该会话标签上会亮一下眼睛图标。
+  - 交出去之前**尽量**隐藏私钥块(`-----BEGIN … PRIVATE KEY-----` 到 END)与常见令牌(AWS `AKIA…`、GitHub `ghp_…` / `github_pat_…`、
+    Slack `xox…-`),替换为 `[已隐藏]`;这只是兜底,不能保证识别所有密钥。
+  - 「设置 → 外部工具」有活动日志(最近 200 条,只在本机,不同步):记录哪个工具在何时读了哪台主机、读了多少行,
+    以及被拒绝的读屏;**不记录屏幕内容**。
   - 受管理平台开关 `cli_bridge`(与 `ai` 取与)约束:关闭后每个请求都返回 `BRIDGE_DISABLED` 并断开,
     桌面端在下一次拉取开关(≤60 秒)时停止监听,重新开放后自动恢复。
 
@@ -212,11 +221,11 @@ desktop/                    ── 客户端(macOS / Windows 桌面端)
 - 录制同步整文件读入内存单次 PUT,无分片
 
 前端用例:`pnpm test`,在 node 里直接跑 `desktop/src/lib` 等处的纯逻辑自检:白话识别、确认框、终端配色、
-失败输出识别、输入镜像、窗口宽度档位、外部工具配对弹窗,以及 AI 分步执行的响应解析、闸门与循环引擎。
+失败输出识别、输入镜像、窗口宽度档位、外部工具配对与读屏确认弹窗、读屏抽取,以及 AI 分步执行的响应解析、闸门与循环引擎。
 Rust 单测:`cargo test --manifest-path desktop/src-tauri/Cargo.toml --lib`(含 ZMODEM、端口转发、
 AI 分步执行哨兵与只读判定等;Linux 上需先装 GTK/WebKit 开发库)。
 本机接口的协议与 `kite` 命令行是同一 workspace 里的两个 crate,一起跑用 `--workspace`;
-端到端用例(真实 `kite pair` / `status` / `hosts` / `sessions` 连桌面端的桥)在 `--lib` 里。
+端到端用例(真实 `kite pair` / `status` / `hosts` / `sessions` / `screen` 连桌面端的桥)在 `--lib` 里。
 
 集成自检(`desktop/src-tauri/examples/`)。`ai_check` / `sync_check` 用独立临时目录,加
 `KITE_NO_KEYCHAIN=1` 跳过钥匙串授权框;`ssh_check` 读真实应用数据目录,必须与应用同一把

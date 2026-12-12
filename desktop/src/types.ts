@@ -332,6 +332,21 @@ export interface BridgeStatus {
   endpoint: string;
   /** 启动监听失败的原因 */
   error: string | null;
+  /** 读屏许可:每个会话首次确认(默认)/ 始终允许 (#81) */
+  screenPolicy: "ask" | "always";
+}
+
+/** 外部工具活动日志 (#81):不存屏幕或命令输出 */
+export interface BridgeActivity {
+  id: number;
+  at: string;
+  clientId: string;
+  clientName: string;
+  sessionId: string;
+  hostName: string;
+  /** screen_read | screen_denied */
+  action: string;
+  detail: string;
 }
 
 /** 已配对的外部工具 (#79) */

@@ -1,4 +1,4 @@
-//! `kite` 命令行:`pair`、`status`、`hosts`、`sessions`;读屏与执行命令在后续步骤加入。
+//! `kite` 命令行:`pair`、`status`、`hosts`、`sessions`、`screen`;执行命令在后续步骤加入。
 
 pub mod client;
 pub mod store;
@@ -12,6 +12,8 @@ pub use store::TokenStore;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_PROFILE: &str = "default";
 pub const DEFAULT_NAME: &str = "kite 命令行";
+/// 读屏回滚行数上限(与桌面端一致)
+pub const MAX_SCROLLBACK: u32 = 2000;
 
 /// 退出码
 pub mod exit {
@@ -23,6 +25,8 @@ pub mod exit {
     pub const UNAVAILABLE: i32 = 3;
     /// 配对被拒绝 / 超时 / 忙
     pub const PAIR_FAILED: i32 = 4;
+    /// 用户拒绝 / 没有确认
+    pub const DENIED: i32 = 5;
     pub const OTHER: i32 = 1;
 }
 
@@ -44,6 +48,7 @@ pub enum Command {
     Status { profile: String },
     Hosts { query: Option<String>, json: bool, profile: String },
     Sessions { json: bool, profile: String },
+    Screen { session: String, scrollback: u32, json: bool, profile: String },
     Help,
     Version,
 }
@@ -59,11 +64,13 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "status" => (&["--profile"], &[], 0),
         "hosts" => (&["--profile"], &["--json"], 1),
         "sessions" => (&["--profile"], &["--json"], 0),
+        "screen" => (&["--profile", "--scrollback"], &["--json"], 1),
         other => return Err(format!("未知命令 {other}")),
     };
     let mut name = DEFAULT_NAME.to_string();
     let mut profile = DEFAULT_PROFILE.to_string();
     let mut json = false;
+    let mut scrollback: u32 = 0;
     let mut pos: Vec<String> = Vec::new();
     let mut it = args[1..].iter();
     while let Some(arg) = it.next() {
@@ -91,6 +98,13 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         };
         match flag {
             "--name" => name = value,
+            "--scrollback" => {
+                scrollback = value
+                    .parse()
+                    .ok()
+                    .filter(|n| *n <= MAX_SCROLLBACK)
+                    .ok_or_else(|| format!("--scrollback 需要 0–{MAX_SCROLLBACK} 的整数"))?;
+            }
             _ => profile = value,
         }
     }
@@ -104,6 +118,10 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "pair" => Command::Pair { name, profile },
         "hosts" => Command::Hosts { query: pos.pop(), json, profile },
         "sessions" => Command::Sessions { json, profile },
+        "screen" => match pos.pop() {
+            Some(session) => Command::Screen { session, scrollback, json, profile },
+            None => return Err("screen 需要指定会话 id 或主机名".into()),
+        },
         _ => Command::Status { profile },
     })
 }
@@ -113,6 +131,8 @@ pub const USAGE: &str = "用法:
   kite status [--profile 配置名]               检查与 KiteTerm 的连接
   kite hosts [查询] [--json]                   列出已保存的主机(按名称/地址/用户/分组/标签过滤)
   kite sessions [--json]                       列出 KiteTerm 中已打开的 SSH 会话
+  kite screen <会话|主机> [--scrollback 行数] [--json]
+                                               读取会话的终端屏幕(每个会话首次读取需在桌面端确认)
   kite --version
 
 不同工具可用不同的 --profile 分别配对(默认 default),在 KiteTerm「设置 → 外部工具」里可单独撤销。";
@@ -139,6 +159,9 @@ pub async fn run(args: &[String], ctx: &Ctx, out: &mut (dyn Write + Send), err: 
         Command::Status { profile } => status(ctx, &profile, out, err).await,
         Command::Hosts { query, json, profile } => hosts(ctx, &profile, query, json, out, err).await,
         Command::Sessions { json, profile } => sessions(ctx, &profile, json, out, err).await,
+        Command::Screen { session, scrollback, json, profile } => {
+            screen(ctx, &profile, session, scrollback, json, out, err).await
+        }
     }
 }
 
@@ -180,6 +203,8 @@ fn call_failed(err: &mut (dyn Write + Send), e: CallError) -> i32 {
                 kind::PAIR_BUSY => (e.message.clone(), exit::PAIR_FAILED),
                 kind::UNAUTHORIZED => ("令牌无效或已被撤销,请重新运行 kite pair。".to_string(), exit::UNPAIRED),
                 kind::BRIDGE_DISABLED => ("管理员已关闭 KiteTerm 的外部工具访问。".to_string(), exit::UNAVAILABLE),
+                kind::SCREEN_DENIED => (e.message.clone(), exit::DENIED),
+                kind::SCREEN_UNAVAILABLE => (e.message.clone(), exit::UNAVAILABLE),
                 _ => (e.message.clone(), exit::OTHER),
             };
             let _ = writeln!(err, "kite: {msg}");
@@ -342,6 +367,36 @@ async fn sessions(ctx: &Ctx, profile: &str, as_json: bool, out: &mut (dyn Write 
     exit::OK
 }
 
+async fn screen(
+    ctx: &Ctx,
+    profile: &str,
+    session: String,
+    scrollback: u32,
+    as_json: bool,
+    out: &mut (dyn Write + Send),
+    err: &mut (dyn Write + Send),
+) -> i32 {
+    use kite_bridge_proto::msg::{ScreenReadParams, ScreenReadResult, M_SCREEN_READ};
+    let params = ScreenReadParams { session, scrollback: Some(scrollback) };
+    let r: ScreenReadResult = match call_authed(ctx, profile, M_SCREEN_READ, json(&params), err).await {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    if as_json {
+        return print_json(out, &r);
+    }
+    for l in &r.lines {
+        let _ = writeln!(out, "{l}");
+    }
+    if r.alternate {
+        let _ = writeln!(err, "kite: 该会话正在运行全屏程序(vim、less、top 等)");
+    }
+    if r.redacted > 0 {
+        let _ = writeln!(err, "kite: 隐藏了 {} 行疑似密钥的内容", r.redacted);
+    }
+    exit::OK
+}
+
 fn json<T: serde::Serialize>(v: &T) -> serde_json::Value {
     serde_json::to_value(v).unwrap_or(serde_json::Value::Null)
 }
@@ -413,6 +468,29 @@ mod tests {
         assert!(parse(&a(&["hosts", "--json=1"])).is_err(), "--json 不带值");
         assert!(parse(&a(&["pair", "--json"])).is_err());
         assert!(parse(&a(&["pair", "x"])).is_err(), "pair 不接受位置参数");
+    }
+
+    #[test]
+    fn 解析_screen() {
+        let d = DEFAULT_PROFILE.to_string();
+        assert_eq!(
+            parse(&a(&["screen", "web-1"])),
+            Ok(Command::Screen { session: "web-1".into(), scrollback: 0, json: false, profile: d.clone() })
+        );
+        assert_eq!(
+            parse(&a(&["screen", "--scrollback", "200", "s1", "--json"])),
+            Ok(Command::Screen { session: "s1".into(), scrollback: 200, json: true, profile: d.clone() })
+        );
+        assert_eq!(
+            parse(&a(&["screen", "s1", "--scrollback=2000"])),
+            Ok(Command::Screen { session: "s1".into(), scrollback: 2000, json: false, profile: d.clone() })
+        );
+        assert!(parse(&a(&["screen"])).is_err(), "必须指定会话或主机");
+        assert!(parse(&a(&["screen", "a", "b"])).is_err());
+        assert!(parse(&a(&["screen", "s1", "--scrollback", "x"])).is_err());
+        assert!(parse(&a(&["screen", "s1", "--scrollback", "2001"])).is_err(), "上限 2000");
+        assert!(parse(&a(&["screen", "s1", "--scrollback", "-1"])).is_err());
+        assert!(parse(&a(&["hosts", "--scrollback", "1"])).is_err(), "只有 screen 接受 --scrollback");
     }
 
     #[tokio::test]
