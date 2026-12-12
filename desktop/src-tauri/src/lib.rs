@@ -22,6 +22,7 @@ pub mod ssh;
 mod test_support;
 pub mod sync;
 pub mod sync_store;
+pub mod team_crypto;
 pub mod vault;
 
 use std::sync::Arc;
