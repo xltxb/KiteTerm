@@ -144,7 +144,7 @@ mod tests {
     }
 
     fn seed(db: &crate::db::Db) {
-        db.create_group("生产").unwrap();
+        db.create_group("用户自建分组").unwrap();
         db.kv_set("sync_mk_enc", "secret").unwrap();
         std::fs::create_dir_all(db.data_dir.join("recordings")).unwrap();
         std::fs::write(db.data_dir.join("recordings/a.cast"), "screen").unwrap();
@@ -161,7 +161,9 @@ mod tests {
         let old_id = db.device_id();
         let e = DevicesApi::with_base(&db, &v, base).list().await.unwrap_err().to_string();
         assert!(e.starts_with("DEVICE_REVOKED"), "{e}");
-        assert!(db.list_groups().unwrap().is_empty(), "主机分组应清空");
+        let gs = db.list_groups().unwrap();
+        assert!(gs.iter().all(|g| g.name != "用户自建分组"), "用户的分组应清空");
+        assert_eq!(gs.len(), 3, "默认分组立即补回,不必等重启");
         assert!(db.kv_get("sync_mk_enc").unwrap().is_none(), "主密钥应清除");
         assert!(account::token(&db, &v).is_err(), "令牌应清除");
         assert!(!db.data_dir.join("recordings").exists(), "录制文件应删除");

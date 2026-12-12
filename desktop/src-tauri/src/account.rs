@@ -195,6 +195,8 @@ pub fn wipe_local(db: &Db) -> Result<()> {
         }
     }
     db.kv_set("device_id", &uuid::Uuid::new_v4().to_string())?;
+    // 默认分组是首次建库时种下的,清空后立即补回,界面重载后不必等重启
+    db.seed_groups()?;
     let rec = db.data_dir.join("recordings");
     if rec.exists() {
         std::fs::remove_dir_all(rec)?;
