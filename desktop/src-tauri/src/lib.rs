@@ -24,6 +24,8 @@ pub mod sync;
 pub mod sync_store;
 pub mod team_crypto;
 pub mod identity;
+pub mod team_sync;
+pub mod team_platform;
 pub mod vault;
 
 use std::sync::Arc;
@@ -169,6 +171,12 @@ pub fn run() {
             commands::sync_status,
             commands::sync_set_device_label,
             commands::identity_info,
+            commands::team_list,
+            commands::team_sync_errors,
+            commands::team_create,
+            commands::team_invite,
+            commands::team_join,
+            commands::team_move_entity,
             commands::sync_get_config,
             commands::sync_save_config,
             commands::sync_now,

@@ -55,6 +55,24 @@ pub trait ObjectStore: Send + Sync {
     fn delete(&self, key: &str) -> impl Future<Output = Result<(), StoreError>> + Send;
 }
 
+/// 借用也是存储:同一个存储可以交给需要按值持有的调用方
+impl<T: ObjectStore> ObjectStore for &T {
+    fn get(&self, key: &str)
+        -> impl Future<Output = Result<Option<(Vec<u8>, Option<String>)>, StoreError>> + Send {
+        (**self).get(key)
+    }
+    fn put(&self, key: &str, data: Vec<u8>, cond: PutCond)
+        -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).put(key, data, cond)
+    }
+    fn list(&self, prefix: &str) -> impl Future<Output = Result<Vec<ObjectMeta>, StoreError>> + Send {
+        (**self).list(prefix)
+    }
+    fn delete(&self, key: &str) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).delete(key)
+    }
+}
+
 // ---------------------------------------------------------------- S3
 
 /// S3 实现。注意 rust-s3 以 `default-features = false` 引入,没有 `fail-on-err`:

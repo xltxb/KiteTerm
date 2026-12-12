@@ -21,6 +21,13 @@ pub struct Host {
     pub key_id: Option<String>,
     pub last_connected_at: Option<String>,
     pub latency_ms: Option<u32>,
+    /// 所属空间:`personal` 或 `team:{tid}`。不进同步 payload(由所在流决定)
+    #[serde(default = "personal_space")]
+    pub space: String,
+}
+
+pub fn personal_space() -> String {
+    "personal".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +54,8 @@ pub struct SshKeyMeta {
     pub sync_enabled: bool,
     pub created_at: String,
     pub used_by_hosts: i64,
+    #[serde(default = "personal_space")]
+    pub space: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +67,8 @@ pub struct Snippet {
     pub tags: Vec<String>,
     pub use_count: i64,
     pub updated_at: String,
+    #[serde(default = "personal_space")]
+    pub space: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

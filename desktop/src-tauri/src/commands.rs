@@ -481,6 +481,44 @@ pub fn identity_info(state: State<AppState>) -> Result<Option<crate::identity::I
     crate::identity::info(&state.db, &state.vault)
 }
 
+// ---- 团队空间 ----
+
+#[tauri::command]
+pub fn team_list(state: State<AppState>) -> Result<Vec<crate::db::TeamRow>> {
+    state.db.list_teams()
+}
+
+/// 上次团队同步的错误 `[(tid, 错误)]`
+#[tauri::command]
+pub fn team_sync_errors(state: State<AppState>) -> Result<Vec<(String, String)>> {
+    Ok(state
+        .db
+        .kv_get(sync::KV_TEAM_ERRORS)?
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn team_create(state: State<'_, AppState>, name: String) -> Result<crate::db::TeamRow> {
+    sync::team_create(&state.db, &state.vault, &name).await
+}
+
+#[tauri::command]
+pub async fn team_invite(state: State<'_, AppState>, tid: String, role: String) -> Result<String> {
+    sync::team_invite(&state.db, &state.vault, &tid, &role).await
+}
+
+#[tauri::command]
+pub async fn team_join(state: State<'_, AppState>, link: String) -> Result<crate::db::TeamRow> {
+    sync::team_join(&state.db, &state.vault, &link).await
+}
+
+/// 把主机 / 密钥 / 片段移到另一个空间(个人 ↔ 团队),返回新 id
+#[tauri::command]
+pub fn team_move_entity(state: State<AppState>, entity: String, id: String, target: String) -> Result<String> {
+    state.db.move_entity(&entity, &id, &target)
+}
+
 #[tauri::command]
 pub fn sync_set_device_label(
     state: State<AppState>,

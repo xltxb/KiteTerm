@@ -145,7 +145,7 @@ pub fn current(db: &Db) -> Result<Option<AccountInfo>> {
         .and_then(|j| serde_json::from_str(&j).ok()))
 }
 
-fn token(db: &Db, vault: &Vault) -> Result<String> {
+pub(crate) fn token(db: &Db, vault: &Vault) -> Result<String> {
     let enc = db
         .kv_get(KV_TOKEN)?
         .ok_or_else(|| AppError("LOGIN_REQUIRED: 请先登录账户".into()))?;
@@ -157,7 +157,7 @@ fn token(db: &Db, vault: &Vault) -> Result<String> {
     String::from_utf8(raw).map_err(|_| AppError("令牌解码失败".into()))
 }
 
-async fn api_error(resp: reqwest::Response) -> AppError {
+pub(crate) async fn api_error(resp: reqwest::Response) -> AppError {
     let status = resp.status();
     let body: serde_json::Value = resp.json().await.unwrap_or_default();
     let code = body["error"]["code"].as_str().unwrap_or("");

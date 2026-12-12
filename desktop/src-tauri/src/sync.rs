@@ -38,7 +38,7 @@ const KV_SNAP_SEEN: &str = "sync_snapshot_seen";
 const KV_FLAG_KEY_SYNC: &str = "sync_flag_key_sync";
 
 /// 压实阈值:早于该秒数且已被本机应用的 oplog 对象并入快照后删除(默认 30 天;测试可用环境变量收窄)
-fn compact_max_age_secs() -> i64 {
+pub(crate) fn compact_max_age_secs() -> i64 {
     std::env::var("KITE_COMPACT_MAX_AGE_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -57,22 +57,22 @@ struct Manifest {
 
 /// 压实快照:全量实体终态(每实体一条 WireOp,保留原 lamport/device 供 LWW)
 #[derive(Serialize, Deserialize)]
-struct Snapshot {
-    lamport: i64,
-    entries: Vec<WireOp>,
+pub(crate) struct Snapshot {
+    pub(crate) lamport: i64,
+    pub(crate) entries: Vec<WireOp>,
 }
 
 /// 桶内 oplog 条目的明文结构(整体加密后落桶)
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct WireOp {
-    entity: String,
-    entity_id: String,
-    op: String,
-    payload: Option<serde_json::Value>,
-    lamport: i64,
-    device_id: String,
-    created_at: String,
+pub(crate) struct WireOp {
+    pub(crate) entity: String,
+    pub(crate) entity_id: String,
+    pub(crate) op: String,
+    pub(crate) payload: Option<serde_json::Value>,
+    pub(crate) lamport: i64,
+    pub(crate) device_id: String,
+    pub(crate) created_at: String,
 }
 
 pub fn get_config(db: &Db) -> Result<SyncConfig> {
@@ -210,6 +210,11 @@ pub fn get_status(db: &Db) -> Result<SyncStatus> {
 async fn open_bucket(db: &Db, vault: &Vault) -> Result<(Box<Bucket>, SyncConfig, String)> {
     let cfg = get_config(db)?;
     let creds_info = crate::account::sync_credentials(db, vault).await?;
+    let bucket = bucket_from(&creds_info)?;
+    Ok((bucket, cfg, creds_info.prefix))
+}
+
+fn bucket_from(creds_info: &crate::account::PlatformCreds) -> Result<Box<Bucket>> {
     let region = Region::Custom {
         region: creds_info.region.clone(),
         endpoint: creds_info.endpoint.clone(),
@@ -224,8 +229,17 @@ async fn open_bucket(db: &Db, vault: &Vault) -> Result<(Box<Bucket>, SyncConfig,
     .map_err(|e| AppError(format!("凭据错误: {e}")))?;
     let bucket = Bucket::new(&creds_info.bucket, region, creds)
         .map_err(|e| AppError(format!("bucket 初始化失败: {e}")))?;
-    let bucket = if creds_info.path_style { bucket.with_path_style() } else { bucket };
-    Ok((bucket, cfg, creds_info.prefix))
+    Ok(if creds_info.path_style { bucket.with_path_style() } else { bucket })
+}
+
+/// 平台凭据 → 存储。移动端:rust-s3 自己的 TLS 读系统证书库,iOS / Android 上为空 —— 改走预签名 + reqwest
+#[cfg(mobile)]
+fn store_from(bucket: Box<Bucket>) -> Result<crate::sync_store::PresignedS3Store> {
+    crate::sync_store::PresignedS3Store::new(bucket).map_err(|e| AppError(e.to_string()))
+}
+#[cfg(not(mobile))]
+fn store_from(bucket: Box<Bucket>) -> Result<S3Store> {
+    Ok(S3Store(bucket))
 }
 
 fn master_cipher(db: &Db, vault: &Vault) -> Result<XChaCha20Poly1305> {
@@ -284,7 +298,7 @@ pub fn restore_master_from_phrase(db: &Db, vault: &Vault, phrase: &str) -> Resul
     Ok(())
 }
 
-fn scope_allows(cfg: &SyncConfig, flags: &crate::features::Features, entity: &str) -> bool {
+pub(crate) fn scope_allows(cfg: &SyncConfig, flags: &crate::features::Features, entity: &str) -> bool {
     match entity {
         "host" | "forward" | "group" => cfg.scopes.hosts,
         "key" => cfg.scopes.keys && flags.key_sync,
@@ -332,7 +346,7 @@ fn cert_payload_plaintext(vault: &Vault, p: &mut serde_json::Value) -> Result<()
 }
 
 /// 本地 oplog 条目 → 桶内明文结构(key/cert 实体把设备密钥层换成明文,随后整体主密钥加密)
-fn to_wire(vault: &Vault, me: &str, row: &OplogRow) -> Result<WireOp> {
+pub(crate) fn to_wire(vault: &Vault, me: &str, row: &OplogRow) -> Result<WireOp> {
     let mut payload: Option<serde_json::Value> =
         row.payload.as_deref().map(serde_json::from_str).transpose()?;
     if row.op == "put" {
@@ -341,6 +355,15 @@ fn to_wire(vault: &Vault, me: &str, row: &OplogRow) -> Result<WireOp> {
                 "key" => key_payload_plaintext(vault, p)?,
                 "cert" => cert_payload_plaintext(vault, p)?,
                 _ => {}
+            }
+        }
+    }
+    // 所属空间由条目所在的流决定,不随 payload 出网,防止条目自称属于别的空间
+    if let Some(m) = payload.as_mut().and_then(|p| p.as_object_mut()) {
+        m.remove("space");
+        for inner in ["host", "meta"] {
+            if let Some(i) = m.get_mut(inner).and_then(|v| v.as_object_mut()) {
+                i.remove("space");
             }
         }
     }
@@ -402,7 +425,7 @@ fn parse_cert_wire(payload: &serde_json::Value) -> Result<CertWire> {
 /// 必须在 version_accept_remote **之前**调用:那个函数有副作用,一旦记了版本行,
 /// 后面 apply_wire 再 Err 掉整轮同步,下一轮同一条目就会被 LWW 判定跳过、游标照推 ——
 /// 从「静默丢私钥」变成「响一次然后照样丢」。校验不过就 continue:不记版本、不推游标,下轮重试。
-fn precheck_wire(wire: &WireOp) -> Result<()> {
+pub(crate) fn precheck_wire(wire: &WireOp) -> Result<()> {
     if wire.entity != "cert" || wire.op != "put" {
         return Ok(());
     }
@@ -415,6 +438,19 @@ fn precheck_wire(wire: &WireOp) -> Result<()> {
 
 /// 应用一条远端条目(LWW 判定已通过)
 fn apply_wire(db: &Db, vault: &Vault, wire: &WireOp) -> Result<()> {
+    apply_wire_in(db, vault, wire, crate::db::PERSONAL)
+}
+
+/// 应用一条远端条目到指定空间:落库后标记所属空间
+pub(crate) fn apply_wire_in(db: &Db, vault: &Vault, wire: &WireOp, space: &str) -> Result<()> {
+    apply_wire_raw(db, vault, wire, space)?;
+    if wire.op == "put" && space != crate::db::PERSONAL {
+        db.assign_space(&wire.entity, &wire.entity_id, space)?;
+    }
+    Ok(())
+}
+
+fn apply_wire_raw(db: &Db, vault: &Vault, wire: &WireOp, space: &str) -> Result<()> {
     if wire.op == "del" {
         return db.delete_entity_raw(&wire.entity, &wire.entity_id);
     }
@@ -426,7 +462,7 @@ fn apply_wire(db: &Db, vault: &Vault, wire: &WireOp) -> Result<()> {
         "host" => {
             let mut host: Host = serde_json::from_value(payload["host"].clone())?;
             let group_name = payload["groupName"].as_str().unwrap_or_default();
-            host.group_id = db.group_by_name_or_create(group_name)?;
+            host.group_id = db.group_by_name_or_create_in(space, group_name)?;
             db.upsert_host_raw(&host)?;
         }
         "snippet" => {
@@ -443,7 +479,7 @@ fn apply_wire(db: &Db, vault: &Vault, wire: &WireOp) -> Result<()> {
                 .as_str()
                 .ok_or_else(|| AppError("key 条目缺少私钥".into()))?;
             let dev_enc = vault.encrypt(pem.as_bytes())?;
-            db.upsert_key_raw(&meta, &dev_enc)?;
+            db.upsert_key_raw_in(space, &meta, &dev_enc)?;
         }
         "cert" => {
             let c = parse_cert_wire(payload)?;
@@ -496,13 +532,23 @@ fn build_snapshot(
     cfg: &SyncConfig,
     flags: &crate::features::Features,
 ) -> Result<Snapshot> {
+    build_snapshot_in(db, vault, cfg, flags, crate::db::PERSONAL)
+}
+
+pub(crate) fn build_snapshot_in(
+    db: &Db,
+    vault: &Vault,
+    cfg: &SyncConfig,
+    flags: &crate::features::Features,
+    space: &str,
+) -> Result<Snapshot> {
     let now = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
     let hosts = db.list_hosts()?;
     let snippets = db.list_snippets()?;
     let forwards = db.list_forwards()?;
     let groups = db.list_groups()?;
     let mut entries = Vec::new();
-    for (entity, entity_id, lamport, device_id, op) in db.list_sync_versions()? {
+    for (entity, entity_id, lamport, device_id, op) in db.list_sync_versions_in(space)? {
         if !scope_allows(cfg, flags, &entity) {
             continue;
         }
@@ -609,6 +655,9 @@ async fn pull_snapshot(
         if let Err(e) = precheck_wire(wire) {
             // 不记版本:这条下次(下个快照/重推的 oplog)还能重试
             eprintln!("[sync] 跳过快照里的损坏条目 {}/{}: {e}", wire.entity, wire.entity_id);
+            continue;
+        }
+        if db.space_conflict(crate::db::PERSONAL, &wire.entity, &wire.entity_id)? {
             continue;
         }
         if db.version_accept_remote(
@@ -762,13 +811,97 @@ impl SyncOpts {
 /// 无 UI 依赖的一次完整推拉(集成测试亦复用)
 pub async fn sync_once(db: &Db, vault: &Vault) -> Result<()> {
     let (bucket, _cfg, prefix) = open_bucket(db, vault).await?;
-    // 移动端:rust-s3 自己的 TLS 读系统证书库,iOS / Android 上为空 —— 改走预签名 + reqwest
-    #[cfg(mobile)]
-    let store = crate::sync_store::PresignedS3Store::new(bucket).map_err(|e| AppError(e.to_string()))?;
-    #[cfg(not(mobile))]
-    let store = S3Store(bucket);
-    let opts = SyncOpts { identity: crate::features::cached(db).team_vault, ..SyncOpts::personal() };
-    sync_space(db, vault, &store, &prefix, &opts).await
+    let store = store_from(bucket)?;
+    let team_vault = crate::features::cached(db).team_vault;
+    let opts = SyncOpts { identity: team_vault, ..SyncOpts::personal() };
+    sync_space(db, vault, &store, &prefix, &opts).await?;
+    if team_vault {
+        // 团队同步失败不让个人同步失败:错误按团队记下,由团队页展示
+        let errors = match sync_teams_once(db, vault).await {
+            Ok(errs) => errs,
+            Err(e) => vec![(String::new(), e.to_string())],
+        };
+        db.kv_set(KV_TEAM_ERRORS, &serde_json::to_string(&errors)?)?;
+    }
+    Ok(())
+}
+
+/// 上次团队同步的错误:`[(tid, 错误)]`,tid 为空表示整体失败(如平台不可达)
+pub const KV_TEAM_ERRORS: &str = "team_sync_errors";
+const KV_IDENTITY_PUBLISHED: &str = "team_identity_published";
+
+// ---------------------------------------------------------------- 团队空间命令
+
+fn team_me(db: &Db, vault: &Vault) -> Result<(String, crate::team_crypto::Identity)> {
+    if !crate::features::cached(db).team_vault {
+        return Err(AppError("管理员未开启团队空间".into()));
+    }
+    let account = crate::account::current(db)?.ok_or_else(|| AppError("LOGIN_REQUIRED: 请先登录账户".into()))?;
+    let id = crate::identity::local(db, vault)?
+        .ok_or_else(|| AppError("还没有身份密钥 —— 先完成一次云同步".into()))?;
+    Ok((account.id, id))
+}
+
+async fn team_store(platform: &crate::team_platform::HttpPlatform<'_>, tid: &str) -> Result<impl ObjectStore> {
+    store_from(bucket_from(&platform.credentials(tid).await?)?)
+}
+
+pub async fn team_create(db: &Db, vault: &Vault, name: &str) -> Result<crate::db::TeamRow> {
+    use crate::team_sync::TeamPlatform;
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 40 {
+        return Err(AppError("团队名称需为 1–40 个字".into()));
+    }
+    let (uid, id) = team_me(db, vault)?;
+    let platform = crate::team_platform::HttpPlatform::new(db, vault);
+    let tid = platform.create_team(name).await?;
+    let store = team_store(&platform, &tid).await?;
+    let me = crate::team_sync::Me { uid: &uid, id: &id };
+    crate::team_sync::init_team(db, vault, &store, &me, &tid, name).await?;
+    db.get_team(&tid)?.ok_or_else(|| AppError("团队建好后本机读不到".into()))
+}
+
+pub async fn team_invite(db: &Db, vault: &Vault, tid: &str, role: &str) -> Result<String> {
+    use crate::team_crypto::Role;
+    let role = match role {
+        "admin" => Role::Admin,
+        "member" => Role::Member,
+        "readonly" => Role::Readonly,
+        _ => return Err(AppError(format!("未知角色: {role}"))),
+    };
+    let (uid, id) = team_me(db, vault)?;
+    let platform = crate::team_platform::HttpPlatform::new(db, vault);
+    let store = team_store(&platform, tid).await?;
+    let me = crate::team_sync::Me { uid: &uid, id: &id };
+    crate::team_sync::create_invite(db, vault, &store, &platform, &me, tid, role).await
+}
+
+pub async fn team_join(db: &Db, vault: &Vault, link: &str) -> Result<crate::db::TeamRow> {
+    let (uid, id) = team_me(db, vault)?;
+    let platform = crate::team_platform::HttpPlatform::new(db, vault);
+    let me = crate::team_sync::Me { uid: &uid, id: &id };
+    crate::team_sync::join_team(db, &platform, &me, link).await
+}
+
+async fn sync_teams_once(db: &Db, vault: &Vault) -> Result<Vec<(String, String)>> {
+    use crate::team_platform::HttpPlatform;
+    use crate::team_sync::{sync_teams, Me, PlatformIdentity, TeamOpts};
+    let Some(account) = crate::account::current(db)? else { return Ok(vec![]) };
+    // 身份密钥由刚才的个人同步确保;没有就是还没走到那一步
+    let Some(id) = crate::identity::local(db, vault)? else { return Ok(vec![]) };
+    let platform = HttpPlatform::new(db, vault);
+    let published = PlatformIdentity::of(&account.id, &id);
+    if db.kv_get(KV_IDENTITY_PUBLISHED)?.as_deref() != Some(published.fp.as_str()) {
+        platform.publish_identity(&published).await?;
+        db.kv_set(KV_IDENTITY_PUBLISHED, &published.fp)?;
+    }
+    let teams = platform.list_teams().await?;
+    let me = Me { uid: &account.id, id: &id };
+    let open = |tid: String| {
+        let platform = &platform;
+        async move { store_from(bucket_from(&platform.credentials(&tid).await?)?) }
+    };
+    Ok(sync_teams(db, vault, &platform, &me, &teams, open, &TeamOpts::default()).await)
 }
 
 /// 在一个空间(对象前缀)上做一次完整推拉。存储经 `ObjectStore` 抽象,测试可换成 `MemStore`。
@@ -884,6 +1017,10 @@ pub async fn sync_space(
     // ---- 身份密钥:随个人空间同步(团队空间的前提)----
     if opts.identity {
         crate::identity::ensure(db, vault, store, prefix, &cipher).await?;
+        // 团队信任锚点随个人空间走;失败只影响团队同步,不让个人同步失败
+        if let Err(e) = crate::team_sync::sync_anchors(db, store, prefix, &cipher).await {
+            eprintln!("[team] 同步信任锚点失败: {e}");
+        }
     }
 
     // ---- 快照引导:先应用最新压实快照(新设备快速引导 / 补齐被压实历史)----
@@ -934,7 +1071,10 @@ pub async fn sync_space(
                     eprintln!("[sync] 跳过损坏条目 {key}: {e}");
                     continue;
                 }
-                if scope_allows(&cfg, &flags, &wire.entity)
+                // 空间隔离:该 id 在本地属于团队空间,个人流不得覆盖(重试也不会变好,游标照推)
+                if db.space_conflict(crate::db::PERSONAL, &wire.entity, &wire.entity_id)? {
+                    eprintln!("[sync] 拒收越界条目 {key}");
+                } else if scope_allows(&cfg, &flags, &wire.entity)
                     && db.version_accept_remote(
                         &wire.entity,
                         &wire.entity_id,
@@ -1342,6 +1482,52 @@ mod store_tests {
     }
 
     #[tokio::test]
+    async fn 个人流不能覆盖团队实体() {
+        let store = MemStore::new();
+        let (a, va) = device("iso-p-a", 1);
+        let (b, vb) = device("iso-p-b", 2);
+        b.upsert_team(&crate::db::TeamRow {
+            tid: "t1".into(), name: "x".into(), role: "member".into(), ver: 1,
+            status: "active".into(), export_policy: "allow".into(),
+        })
+        .unwrap();
+        let tid_snip = snip(&b, "团队", "团队命令");
+        let team_id = b.move_entity("snippet", &tid_snip, "team:t1").unwrap();
+        // A 的个人流里出现同 id 的条目(另一台设备被改过 / 撞 id)
+        a.oplog_append("snippet", &team_id, "put",
+            Some(format!(r#"{{"id":"{team_id}","name":"x","command":"覆盖","tags":[],"useCount":0,"updatedAt":"x"}}"#)))
+            .unwrap();
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        sync_space(&b, &vb, &store, "users/u1", &opts()).await.unwrap();
+        let s = b.list_snippets().unwrap().into_iter().find(|s| s.id == team_id).unwrap();
+        assert_eq!((s.command.as_str(), s.space.as_str()), ("团队命令", "team:t1"));
+    }
+
+    #[test]
+    fn 所属空间不随_payload_出网() {
+        let (db, v) = device("strip", 1);
+        db.upsert_team(&crate::db::TeamRow {
+            tid: "t1".into(), name: "x".into(), role: "member".into(), ver: 1,
+            status: "active".into(), export_policy: "allow".into(),
+        })
+        .unwrap();
+        let h = db
+            .save_host(crate::models::HostInput {
+                id: None, name: "web".into(), addr: Some("h".into()), port: None, user: None,
+                group_id: None, tags: None, key_id: None,
+            })
+            .unwrap();
+        let new = db.move_entity("host", &h.id, "team:t1").unwrap();
+        let row = db.oplog_after_in("team:t1", 0).unwrap().into_iter().find(|r| r.entity_id == new).unwrap();
+        assert!(row.payload.as_deref().unwrap().contains("team:t1"), "本地 payload 带 space(前提)");
+        let wire = to_wire(&v, "dev", &row).unwrap();
+        assert!(!serde_json::to_string(&wire).unwrap().contains("team:t1"));
+        let s = snip(&db, "x", "x");
+        let srow = db.oplog_after(0).unwrap().into_iter().find(|r| r.entity_id == s).unwrap();
+        assert!(serde_json::to_value(to_wire(&v, "dev", &srow).unwrap().payload).unwrap().get("space").is_none());
+    }
+
+    #[tokio::test]
     async fn 团队空间的变更不进个人同步() {
         let store = MemStore::new();
         let (a, va) = device("space-a", 1);
@@ -1544,6 +1730,21 @@ mod store_tests {
     fn fp_of(db: &Db, v: &Vault) -> String {
         let id = crate::identity::local(db, v).unwrap().expect("应已有身份");
         crate::team_crypto::hex(&crate::team_crypto::fingerprint(&id.public()))
+    }
+
+    #[tokio::test]
+    async fn 团队信任锚点随个人同步到同账户的其他设备() {
+        let store = MemStore::new();
+        let (a, va) = device("anchor-a", 1);
+        let (b, vb) = device("anchor-b", 2);
+        a.kv_set("team_admin_hint_t9", "0123456789abcdef0123").unwrap();
+        sync_space(&a, &va, &store, "users/u1", &with_identity()).await.unwrap();
+        sync_space(&b, &vb, &store, "users/u1", &with_identity()).await.unwrap();
+        assert_eq!(b.kv_get("team_admin_hint_t9").unwrap().as_deref(), Some("0123456789abcdef0123"));
+        // 关闭团队空间时不碰锚点
+        let (c, vc) = device("anchor-c", 3);
+        sync_space(&c, &vc, &store, "users/u1", &SyncOpts::personal()).await.unwrap();
+        assert!(c.kv_get("team_admin_hint_t9").unwrap().is_none());
     }
 
     #[tokio::test]

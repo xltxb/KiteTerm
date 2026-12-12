@@ -55,6 +55,7 @@ pub fn run(db: &Db, vault: &Vault) -> Result<usize> {
 
     // ---- kv 里的密文(AI 模型密钥、账户令牌)----
     let mut kv_keys = db.kv_keys_with_prefix(KV_AI_KEY_PREFIX)?;
+    kv_keys.extend(db.kv_keys_with_prefix(crate::team_sync::KV_TEAM_KEY_PREFIX)?);
     kv_keys.extend(KV_ENCRYPTED.iter().map(|s| s.to_string()));
     for key in kv_keys {
         let Some(encoded) = db.kv_get(&key)? else { continue };
