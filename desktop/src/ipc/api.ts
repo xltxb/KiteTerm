@@ -101,6 +101,8 @@ export interface KiteIpc {
   writeSession(id: string, data: string): Promise<void>;
   resizeSession(id: string, cols: number, rows: number): Promise<void>;
   closeSession(id: string): Promise<void>;
+  /** 回前台 / 网络恢复:正在退避等待的会话立即重连 (#110) */
+  reconnectNow(id: string): Promise<void>;
   onSessionData(cb: (id: string, data: string) => void): Unsubscribe;
   onSessionState(cb: (info: SessionInfo) => void): Unsubscribe;
 

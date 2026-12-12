@@ -1281,3 +1281,11 @@
 .key-btn[data-mod="once"] { color: var(--accent-text); border-color: var(--accent); background: var(--accent-subtle); }
 .key-btn[data-mod="locked"] { color: var(--surface-page); border-color: var(--accent); background: var(--accent); }
 .key-page { min-width: 44px; }
+
+/* 手机切后台时的隐私遮罩 (#110):盖住终端与主机列表,系统后台快照里只剩品牌名 */
+.privacy-mask {
+  position: fixed; inset: 0; z-index: 9999;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--term-bg);
+  color: var(--text-faint); font-family: var(--font-mono, monospace); letter-spacing: 0.2em;
+}

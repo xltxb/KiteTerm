@@ -160,6 +160,39 @@ pub enum Ctl {
     AgentReset,
     /// 用户在浮条点取消
     CancelTransfer,
+    /// 回前台 / 网络切换:打断重连退避,立即尝试 (#110)。已连接时忽略,免得误杀正在跑的程序
+    ReconnectNow,
+}
+
+/// 退避等待的结果
+#[derive(Debug)]
+pub(crate) enum Backoff {
+    /// 等满了,照常重连
+    Elapsed,
+    /// 回前台 / 网络切换 / 用户敲键:立即重连
+    Now,
+    /// 用户关了标签:不再重连
+    Closed,
+}
+
+/// 重连成功后打印的提示:远端是一个新的 shell,之前的状态已丢失
+pub(crate) const RECONNECTED_LINE: &str =
+    "已重新连接 · 这是新的 shell,之前的工作目录和运行中的程序已丢失(建议在远端用 tmux / screen 保持会话)";
+
+/// 重连退避等待:等满 `delay`,或被立即重连 / 敲键打断,或被关闭中止。
+/// 窗口尺寸变化等其他消息不打断(重连时会从会话信息取最新尺寸)。
+pub(crate) async fn backoff_wait(delay: Duration, ctl_rx: &mut mpsc::UnboundedReceiver<Ctl>) -> Backoff {
+    let deadline = tokio::time::Instant::now() + delay;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return Backoff::Elapsed,
+            ctl = ctl_rx.recv() => match ctl {
+                Some(Ctl::Close) | None => return Backoff::Closed,
+                Some(Ctl::ReconnectNow) | Some(Ctl::Data(_)) => return Backoff::Now,
+                Some(_) => {}
+            },
+        }
+    }
 }
 
 pub struct SessionEntry {
@@ -612,7 +645,7 @@ async fn run_session(
                             pending_drop = Some(PendingDrop::new(files, Instant::now()));
                             if channel.data(DROP_RZ_COMMAND).await.is_err() { break; }
                         }
-                        Ctl::SendFiles(_) | Ctl::ReceiveInto(_) | Ctl::CancelTransfer => {
+                        Ctl::SendFiles(_) | Ctl::ReceiveInto(_) | Ctl::CancelTransfer | Ctl::ReconnectNow => {
                             // 非传输态收到,忽略(仅传输态由 zmodem::run 消费)
                         }
                         // 已由 agent_ctl 处理
@@ -635,12 +668,8 @@ async fn run_session(
         let mut reconnected = false;
         for (attempt, delay) in [1u64, 2, 4, 8, 8].iter().enumerate() {
             emit_line(&app, &id, &format!("连接断开,{delay}s 后重连(第 {}/5 次)…", attempt + 1));
-            // 等待期间用户可关闭标签中止重连
-            let closed = tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(*delay)) => false,
-                ctl = ctl_rx.recv() => matches!(ctl, Some(Ctl::Close) | None),
-            };
-            if closed {
+            // 等待期间用户可关闭标签中止重连;回前台 / 网络切换可打断等待立即重连
+            if let Backoff::Closed = backoff_wait(Duration::from_secs(*delay), &mut ctl_rx).await {
                 break;
             }
             match connect_host(db.clone(), &vault, &host_id, password.as_deref()).await {
@@ -661,7 +690,7 @@ async fn run_session(
                             }) {
                                 emit_state(&app, &info);
                             }
-                            emit_line(&app, &id, "已重新连接");
+                            emit_line(&app, &id, RECONNECTED_LINE);
                             reconnected = true;
                             break;
                         }
@@ -1054,7 +1083,7 @@ async fn run_with_cancel(
                     Some(Ctl::Data(_)) | Some(Ctl::SendFiles(_)) | Some(Ctl::ReceiveInto(_)) | Some(Ctl::DropUpload(_)) => {}
                     // 传输期间来的 agent 步骤直接丢掉 —— sender 一 drop,
                     // 等在另一头的 exec_step 就会收到 AGENT_STEP_ABORTED
-                    Some(Ctl::AgentStep(..)) | Some(Ctl::AgentCancel(_)) | Some(Ctl::AgentReset) => {}
+                    Some(Ctl::AgentStep(..)) | Some(Ctl::AgentCancel(_)) | Some(Ctl::AgentReset) | Some(Ctl::ReconnectNow) => {}
                 },
             }
         };
@@ -1092,7 +1121,7 @@ async fn await_receive_dir(
             Some(Ctl::Data(_)) | Some(Ctl::SendFiles(_)) | Some(Ctl::DropUpload(_)) => {}
             // 等前端选保存目录期间来的 agent 步骤直接丢掉 —— sender 一 drop,
             // 等在另一头的 exec_step 就会收到 AGENT_STEP_ABORTED
-            Some(Ctl::AgentStep(..)) | Some(Ctl::AgentCancel(_)) | Some(Ctl::AgentReset) => {}
+            Some(Ctl::AgentStep(..)) | Some(Ctl::AgentCancel(_)) | Some(Ctl::AgentReset) | Some(Ctl::ReconnectNow) => {}
         }
     }
 }
@@ -1165,7 +1194,7 @@ async fn handle_zmodem(
                         Some(Ctl::Data(_)) | Some(Ctl::ReceiveInto(_)) | Some(Ctl::DropUpload(_)) => {}
                         // 等前端选发送文件期间来的 agent 步骤直接丢掉 —— sender 一 drop,
                         // 等在另一头的 exec_step 就会收到 AGENT_STEP_ABORTED
-                        Some(Ctl::AgentStep(..)) | Some(Ctl::AgentCancel(_)) | Some(Ctl::AgentReset) => {}
+                        Some(Ctl::AgentStep(..)) | Some(Ctl::AgentCancel(_)) | Some(Ctl::AgentReset) | Some(Ctl::ReconnectNow) => {}
                     }
                 }
             }
@@ -1319,7 +1348,7 @@ mod agent_e2e;
 #[cfg(test)]
 mod tests {
     use super::{
-        await_receive_dir, should_reconnect, split_droppable, transfer_done_line, Ctl, DirChoice,
+        await_receive_dir, backoff_wait, should_reconnect, Backoff, RECONNECTED_LINE, split_droppable, transfer_done_line, Ctl, DirChoice,
         PendingDrop, PwdProbe, SessionEnd, DROP_PENDING_TTL, DROP_RZ_COMMAND, PWD_PROBE_CAP,
     };
     use std::path::{Path, PathBuf};
@@ -1402,6 +1431,73 @@ mod tests {
         let got = await_receive_dir(&mut rx, &mut resize).await;
         assert!(matches!(got, DirChoice::Cancelled { close: false }));
         assert_eq!(resize, Some((100, 40)));
+    }
+
+    #[tokio::test]
+    async fn backoff_reconnect_now_interrupts_wait() {
+        // 回前台 / 网络切换:立即重连要能打断退避等待,不必等满 8 秒
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(Ctl::ReconnectNow).unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(1), backoff_wait(Duration::from_secs(8), &mut rx)).await;
+        assert!(matches!(got, Ok(Backoff::Now)), "应立即返回 Now");
+    }
+
+    #[tokio::test]
+    async fn backoff_keystroke_reconnects_now() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(Ctl::Data(b"x".to_vec())).unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(1), backoff_wait(Duration::from_secs(8), &mut rx)).await;
+        assert!(matches!(got, Ok(Backoff::Now)), "用户敲键说明想用,立即重连");
+    }
+
+    #[tokio::test]
+    async fn backoff_resize_keeps_waiting() {
+        // 旋转屏幕触发的尺寸变化不该提前重连(重连时从会话信息取最新尺寸)
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(Ctl::Resize(80, 24)).unwrap();
+        tx.send(Ctl::AgentReset).unwrap();
+        let start = Instant::now();
+        let got = backoff_wait(Duration::from_millis(300), &mut rx).await;
+        assert!(matches!(got, Backoff::Elapsed));
+        assert!(start.elapsed() >= Duration::from_millis(280), "要等满退避时间,实际 {:?}", start.elapsed());
+    }
+
+    #[tokio::test]
+    async fn backoff_resize_does_not_restart_timer() {
+        // 中途来的尺寸变化不能让计时从头开始,否则不停旋转屏幕会一直不重连
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let _ = tx.send(Ctl::Resize(80, 24));
+            }
+        });
+        let start = Instant::now();
+        assert!(matches!(backoff_wait(Duration::from_millis(400), &mut rx).await, Backoff::Elapsed));
+        assert!(start.elapsed() < Duration::from_millis(550), "计时被重置,实际 {:?}", start.elapsed());
+    }
+
+    #[tokio::test]
+    async fn backoff_close_aborts() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(Ctl::Close).unwrap();
+        assert!(matches!(backoff_wait(Duration::from_secs(8), &mut rx).await, Backoff::Closed));
+        let (tx2, mut rx2) = mpsc::unbounded_channel::<Ctl>();
+        drop(tx2);
+        assert!(matches!(backoff_wait(Duration::from_secs(8), &mut rx2).await, Backoff::Closed));
+    }
+
+    #[tokio::test]
+    async fn backoff_elapses_without_messages() {
+        let (_tx, mut rx) = mpsc::unbounded_channel::<Ctl>();
+        assert!(matches!(backoff_wait(Duration::from_millis(50), &mut rx).await, Backoff::Elapsed));
+    }
+
+    #[test]
+    fn reconnected_line_warns_shell_is_new() {
+        assert!(RECONNECTED_LINE.contains("已重新连接"));
+        assert!(RECONNECTED_LINE.contains("新的 shell"), "要提示远端状态已丢失");
+        assert!(RECONNECTED_LINE.contains("tmux"));
     }
 
     #[tokio::test]

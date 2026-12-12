@@ -1,8 +1,9 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { BridgePairDialog } from "@/components/BridgePairDialog";
 import { BridgeScreenDialog } from "@/components/BridgeScreenDialog";
 import { BridgeApprovalDialog } from "@/components/BridgeApprovalDialog";
 import { ipc } from "@/ipc";
+import { reconnectTargets, shouldMask } from "@/lib/lifecycle";
 import { Sidebar } from "./Sidebar";
 import { CommandPalette } from "./CommandPalette";
 import { TerminalScreen } from "@/screens/TerminalScreen";
@@ -132,6 +133,41 @@ export function App() {
     };
   }, [compact]);
 
+  // 回前台 / 网络恢复:正在退避等待的会话立即重连,不等退避 (#110)。
+  // 已连接的会话不动 —— 连接可能还活着,强行重连会杀掉远端正在跑的程序。
+  useEffect(() => {
+    const kick = () => {
+      if (document.visibilityState !== "visible") return;
+      for (const id of reconnectTargets(useSessionStore.getState().sessions)) {
+        void ipc.reconnectNow(id).catch(() => {});
+      }
+    };
+    document.addEventListener("visibilitychange", kick);
+    window.addEventListener("online", kick);
+    window.addEventListener("focus", kick);
+    return () => {
+      document.removeEventListener("visibilitychange", kick);
+      window.removeEventListener("online", kick);
+      window.removeEventListener("focus", kick);
+    };
+  }, []);
+
+  // 手机切后台 / 进多任务切换器时盖上遮罩,免得系统后台快照里留下终端内容 (#110)
+  const [masked, setMasked] = useState(false);
+  useEffect(() => {
+    if (!compact) { setMasked(false); return; }
+    // 焦点按事件记,不用 document.hasFocus():部分 WebView 在失焦事件里仍报告有焦点
+    let focused = true;
+    const update = (e: Event) => {
+      if (e.type === "blur" || e.type === "pagehide") focused = false;
+      if (e.type === "focus" || e.type === "pageshow") focused = true;
+      setMasked(shouldMask(true, document.visibilityState, focused));
+    };
+    const evs: [EventTarget, string][] = [[document, "visibilitychange"], [window, "blur"], [window, "focus"], [window, "pagehide"], [window, "pageshow"]];
+    for (const [t, e] of evs) t.addEventListener(e, update);
+    return () => { for (const [t, e] of evs) t.removeEventListener(e, update); };
+  }, [compact]);
+
   // 外部工具的 list_sessions 要标出「用户当前看着的标签」
   const activeSessionId = useSessionStore((s) => s.activeId);
   useEffect(() => {
@@ -140,6 +176,7 @@ export function App() {
 
   return (
     <div className="app-shell" data-compact={compact ? "true" : "false"}>
+      {masked && <div className="privacy-mask" aria-hidden="true">KiteTerm</div>}
       {!compact && <Sidebar />}
       <main className="app-main">
         {/* 终端界面始终挂载,避免切屏丢失 xterm DOM;其余界面按需渲染 */}

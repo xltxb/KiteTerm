@@ -61,6 +61,7 @@ export function createTauriIpc(): KiteIpc {
     writeSession: (id, data) => invoke("session_write", { id, data }),
     resizeSession: (id, cols, rows) => invoke("session_resize", { id, cols, rows }),
     closeSession: (id) => invoke("session_close", { id }),
+    reconnectNow: (id) => invoke("session_reconnect_now", { id }),
     onSessionData: (cb) =>
       sub<{ id: string; data: string }>("term://data", (p) => {
         // 后端以 base64 发送保证二进制安全
