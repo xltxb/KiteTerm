@@ -4,7 +4,7 @@
  *  只剩几十列。自动折叠能救这一点,但 naive 的做法(每次 resize 都套用该档
  *  布局)会让用户每次手动展开侧栏都被下一次 resize 打回去 —— 所以只在跨档
  *  的那一刻动作。下面第 3 组就是钉这条。 */
-import { BREAKPOINT_NARROW, BREAKPOINT_TIGHT, layoutForTier, tierOf } from "./breakpoint.ts";
+import { BREAKPOINT_COMPACT, BREAKPOINT_NARROW, BREAKPOINT_TIGHT, layoutForTier, tierOf } from "./breakpoint.ts";
 
 let failed = 0;
 function check(cond: boolean, msg: string) {
@@ -21,6 +21,11 @@ check(tierOf(BREAKPOINT_NARROW - 1) === "narrow", `${BREAKPOINT_NARROW - 1} 落�
 check(tierOf(BREAKPOINT_TIGHT) === "narrow", `边界 ${BREAKPOINT_TIGHT} 本身仍属 narrow`);
 check(tierOf(BREAKPOINT_TIGHT - 1) === "tight", `${BREAKPOINT_TIGHT - 1} 落入 tight`);
 check(tierOf(980) === "tight", "minWidth 980 属 tight");
+// 移动端 (#108):手机宽度单独一档
+check(BREAKPOINT_COMPACT === 768, "compact 阈值 768");
+check(tierOf(BREAKPOINT_COMPACT) === "tight", "768 本身仍属 tight(平板走接近桌面的布局)");
+check(tierOf(BREAKPOINT_COMPACT - 1) === "compact", "767 落入 compact");
+check(tierOf(360) === "compact" && tierOf(430) === "compact", "手机宽度属 compact");
 
 // ---- 2. 各档位的目标布局 ----
 const wide = layoutForTier("wide");
@@ -32,6 +37,9 @@ check(narrow.rightPanelOpen, "narrow:右栏仍打开 —— 折叠侧栏已省�
 
 const tight = layoutForTier("tight");
 check(tight.sidebarCollapsed && !tight.rightPanelOpen, "tight:侧栏折叠且右栏收起");
+
+const compact = layoutForTier("compact");
+check(compact.sidebarCollapsed && !compact.rightPanelOpen, "compact:侧栏(由底部 Tab 取代)折叠、右栏收起");
 
 // ---- 3. 跨档才动作:档内的 resize 不能覆盖用户的手动操作 ----
 {

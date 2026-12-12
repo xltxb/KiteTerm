@@ -148,7 +148,7 @@ function MembersCard({ team, me }: { team: TeamRow; me: string | null }) {
       {error && <div className="fs-sm t-danger mt-8">{error}</div>}
       {!members && !error && <div className="fs-sm t-faint mt-8">读取中…</div>}
       {members?.map((m) => (
-        <div key={m.uid} className="row gap-8 mt-10" style={{ alignItems: "center", borderTop: "1px solid var(--border-subtle)", paddingTop: 10 }}>
+        <div key={m.uid} className="row gap-8 mt-10 member-row" style={{ alignItems: "center", borderTop: "1px solid var(--border-subtle)", paddingTop: 10 }}>
           <div className="grow lh-normal">
             <div className="row gap-6">
               <span className="mono fs-sm t-strong">{m.uid}{m.uid === me ? "(我)" : ""}</span>
@@ -301,8 +301,8 @@ export function TeamsScreen() {
         )}
 
         {on && visible.length > 0 && current && (
-          <div className="row gap-16" style={{ alignItems: "flex-start" }}>
-            <div className="col gap-8" style={{ width: 220, flexShrink: 0 }}>
+          <div className="row gap-16 teams-layout" style={{ alignItems: "flex-start" }}>
+            <div className="col gap-8 teams-list" style={{ width: 220, flexShrink: 0 }}>
               {visible.map((t) => (
                 <div
                   key={t.tid}

@@ -23,9 +23,15 @@ import { useSyncStore } from "@/stores/sync";
 import { useUiStore } from "@/stores/ui";
 import { useTeamsStore } from "@/stores/teams";
 import { confirmAction } from "@/lib/dialog";
+import { mobileScreen } from "@/lib/mobileNav";
+import { BottomTabs } from "@/mobile/BottomTabs";
+import { MeSwitch } from "@/mobile/MeSwitch";
 
 export function App() {
-  const { screen, setPalette, loadSettings, go } = useUiStore();
+  const { screen: rawScreen, setPalette, loadSettings, go } = useUiStore();
+  const compact = useUiStore((s) => s.widthTier === "compact");
+  // 手机宽度下隐藏的屏(传输、转发、证书、密钥)回落到主机 (#108)
+  const screen = compact ? mobileScreen(rawScreen) : rawScreen;
   const load = useDataStore((s) => s.load);
   const loadSync = useSyncStore((s) => s.load);
   const loadFeatures = useFeaturesStore((s) => s.load);
@@ -119,13 +125,14 @@ export function App() {
   }, [activeSessionId]);
 
   return (
-    <div className="app-shell">
-      <Sidebar />
+    <div className="app-shell" data-compact={compact ? "true" : "false"}>
+      {!compact && <Sidebar />}
       <main className="app-main">
         {/* 终端界面始终挂载,避免切屏丢失 xterm DOM;其余界面按需渲染 */}
         <div className="screen-slot" data-visible={screen === "terminal" ? "true" : "false"}>
           <TerminalScreen />
         </div>
+        {compact && (screen === "sync" || screen === "settings" || screen === "teams") && <MeSwitch />}
         {screen === "hosts" && <HostsScreen />}
         {screen === "transfer" && <TransferScreen />}
         {screen === "forwards" && <ForwardsScreen />}
@@ -137,6 +144,7 @@ export function App() {
         {screen === "teams" && <TeamsScreen />}
         {screen === "settings" && <SettingsScreen />}
       </main>
+      {compact && <BottomTabs />}
       <CommandPalette />
       <BridgePairDialog />
       <BridgeScreenDialog />

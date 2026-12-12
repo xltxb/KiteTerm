@@ -40,24 +40,26 @@ export function HostRow({
   return (
     <div className="list-row hoverable">
       <div className="icon-chip md">{hostIcon(host)}</div>
-      <div className="fnone lh-snug" style={{ width: 200 }}>
+      <div className="fnone lh-snug host-name-col" style={{ width: 200 }}>
         <div className="row gap-6 fs-md w-semi t-strong">{host.name}<SpaceBadge space={host.space} /></div>
         <div className="mono fs-xs t-faint">
           {host.user}@{host.addr} · :{host.port}
         </div>
       </div>
-      <div className="row gap-6 grow clip">
+      <div className="row gap-6 grow clip desk-only">
         {host.tags.map((t) => <span key={t} className="tag-pill">{t}</span>)}
       </div>
       <span className="row gap-6 mono fs-xs t-muted" style={{ width: 64 }}>
         <span className="dot-sm" style={{ background: latColor(host.latencyMs) }} />
         {host.latencyMs != null ? `${host.latencyMs}ms` : "—"}
       </span>
-      <span className="row gap-6 fs-xs t-faint" style={{ width: 150 }}>
+      <span className="row gap-6 fs-xs t-faint desk-only" style={{ width: 150 }}>
         <KeyRound size={12} />{keyName}
       </span>
-      <span className="fs-xs t-faint" style={{ width: 96 }}>{host.lastConnectedAt ?? "从未连接"}</span>
+      <span className="fs-xs t-faint desk-only" style={{ width: 96 }}>{host.lastConnectedAt ?? "从未连接"}</span>
       <Button variant="secondary" loading={connecting} onClick={onConnect}>连接</Button>
+      {/* 移动端主机列表只读(设计文档 MVP):编辑、删除、移动归属只在桌面 */}
+      <span className="row desk-only">
       <MoveSpaceButton entity="host" id={host.id} space={host.space} withKey={!!host.keyId} />
       <div
         className="icon-btn sm plain"
@@ -75,6 +77,7 @@ export function HostRow({
       >
         <Trash2 size={15} />
       </div>
+      </span>
     </div>
   );
 }

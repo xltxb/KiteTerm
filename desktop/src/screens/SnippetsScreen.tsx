@@ -84,7 +84,7 @@ export function SnippetsScreen() {
         <ScreenHeader eyebrow="SNIPPETS" title="命令片段" screen="snippets">
           <SpaceFilter />
           <TextInput className="search" placeholder="搜索片段…" value={query} onChange={(e) => setQuery(e.target.value)} />
-          <Button variant="primary" onClick={() => setShowNew(true)}>新建片段</Button>
+          <Button variant="primary" className="desk-only" onClick={() => setShowNew(true)}>新建片段</Button>
         </ScreenHeader>
 
         <div className="grid-2">
@@ -96,6 +96,8 @@ export function SnippetsScreen() {
               <div className="row gap-8">
                 <span className="grow row gap-6 w-bold fs-md t-strong">{s.name}<SpaceBadge space={s.space} /></span>
                 <span className="fs-xs t-faint">用过 {s.useCount} 次</span>
+                {/* 移动端片段只读:编辑、删除、移动归属只在桌面 */}
+                <span className="row gap-8 desk-only">
                 <MoveSpaceButton entity="snippet" id={s.id} space={s.space} />
                 <div
                   className="icon-action sm"
@@ -113,6 +115,7 @@ export function SnippetsScreen() {
                 >
                   <Trash2 size={13} />
                 </div>
+                </span>
               </div>
               <div
                 className="mono fs-sm t-body r-md ellipsis lh-normal bg-sunken bd-subtle p-10"

@@ -6,14 +6,17 @@
  *    wide   (>=1180):228 + 终端 + 284,终端约 112 列
  *    narrow (1040~1180):折叠侧栏省 164px,终端回到约 100 列
  *    tight  (<1040):再收起右栏省 284px,终端约 118 列
- *  tauri.conf.json 的 minWidth 是 980,所以 tight 是最窄的一档。
+ *  tauri.conf.json 的 minWidth 是 980,桌面上 tight 是最窄的一档。
+ *    compact(<768):手机 (#108)。侧栏换成底部 Tab,右栏收起;平板(>=768)仍走 tight。
  */
+export const BREAKPOINT_COMPACT = 768;
 export const BREAKPOINT_NARROW = 1180;
 export const BREAKPOINT_TIGHT = 1040;
 
-export type WidthTier = "wide" | "narrow" | "tight";
+export type WidthTier = "wide" | "narrow" | "tight" | "compact";
 
 export function tierOf(width: number): WidthTier {
+  if (width < BREAKPOINT_COMPACT) return "compact";
   if (width < BREAKPOINT_TIGHT) return "tight";
   if (width < BREAKPOINT_NARROW) return "narrow";
   return "wide";
@@ -23,6 +26,6 @@ export function tierOf(width: number): WidthTier {
 export function layoutForTier(tier: WidthTier): { sidebarCollapsed: boolean; rightPanelOpen: boolean } {
   return {
     sidebarCollapsed: tier !== "wide",
-    rightPanelOpen: tier !== "tight",
+    rightPanelOpen: tier !== "tight" && tier !== "compact",
   };
 }
