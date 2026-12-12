@@ -3,7 +3,10 @@
 name: CI
 
 on:
+  # 分支只在 main 上按 push 跑;其他分支走 pull_request,免得同一提交跑两遍
+  # (两遍同时拉 gradle 依赖曾把 Maven Central 打到 429 限流)
   push:
+    branches: [main]
     paths: ["desktop/**", ".github/workflows/ci.yml", ".github/scripts/**"]
   pull_request:
     paths: ["desktop/**", ".github/workflows/ci.yml", ".github/scripts/**"]
@@ -59,6 +62,8 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+      # 缓存 gradle 发行包与依赖:每次现拉会撞上 Maven Central 的 429 限流
+      - uses: gradle/actions/setup-gradle@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
