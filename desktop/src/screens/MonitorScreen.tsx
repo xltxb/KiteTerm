@@ -1,10 +1,17 @@
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import { ScreenHeader } from "@/components/ui";
 import { Bar, ProcTable } from "@/components/monitor";
 import { useMonitorStore } from "@/stores/monitor";
+import { useSessionStore } from "@/stores/session";
+import { useUiStore } from "@/stores/ui";
+import { overviewOrder } from "@/lib/mobileView";
 
 export function MonitorScreen() {
   const { samples, load } = useMonitorStore();
+  const compact = useUiStore((s) => s.widthTier === "compact");
+  const currentHostId = useSessionStore((s) => s.sessions.find((x) => x.id === s.activeId)?.hostId ?? null);
+  // 手机上当前会话的主机排第一并标「当前」,进程只列前 5 (#111)
+  const ordered = useMemo(() => overviewOrder(samples, compact ? currentHostId : null), [samples, compact, currentHostId]);
 
   useEffect(() => { void load(); }, [load]);
 
@@ -12,7 +19,7 @@ export function MonitorScreen() {
     <div className="screen vscroll">
       <div className="screen-inner wide">
         <ScreenHeader eyebrow="MONITORING" title="服务器监控" screen="monitor">
-          <span className="fs-sm t-faint">每 5s 刷新 · 经 SSH 采集,无需装 agent</span>
+          <span className="fs-sm t-faint desk-only">每 5s 刷新 · 经 SSH 采集,无需装 agent</span>
         </ScreenHeader>
 
         {samples.length === 0 && (
@@ -22,11 +29,12 @@ export function MonitorScreen() {
         )}
 
         <div className="grid-2">
-          {samples.map((m) => (
+          {ordered.map((m) => (
             <div key={m.hostId} className="card hover-card col gap-12 pad-card">
               <div className="row gap-10">
                 <span className={m.online ? "dot-lg dot-ok" : "dot-lg dot-danger"} />
-                <span className="grow mono w-semi fs-md t-strong">{m.hostName}</span>
+                <span className="grow mono w-semi fs-md t-strong ellipsis">{m.hostName}</span>
+                {compact && m.hostId === currentHostId && <span className="tag-pill">当前</span>}
                 <span className="mono fs-xs t-faint">{m.uptime}</span>
               </div>
               <Bar label="CPU" val={m.cpu} />
@@ -36,7 +44,7 @@ export function MonitorScreen() {
                 <span>{m.load}</span>
                 <span>{m.netUp} {m.netDown}</span>
               </div>
-              {m.online && <ProcTable procs={m.procs ?? []} />}
+              {m.online && (compact ? <ProcTable procs={m.procs ?? []} fold={5} compact /> : <ProcTable procs={m.procs ?? []} />)}
             </div>
           ))}
         </div>

@@ -9,6 +9,7 @@ import { confirmAction } from "@/lib/dialog";
 import { MoveSpaceButton, SpaceBadge, SpaceFilter } from "@/components/SpaceControls";
 import { useTeamsStore } from "@/stores/teams";
 import { filterBySpace, readonlyReason } from "@/lib/spaces";
+import { snippetTarget } from "@/lib/mobileView";
 
 function SnippetModal({ edit, onClose }: { edit?: Snippet; onClose: () => void }) {
   const saveSnippet = useDataStore((s) => s.saveSnippet);
@@ -54,6 +55,8 @@ export function SnippetsScreen() {
   const { snippets, bumpSnippet, deleteSnippet } = useDataStore();
   const runCommand = useSessionStore((s) => s.runCommand);
   const sessions = useSessionStore((s) => s.sessions);
+  const activeId = useSessionStore((s) => s.activeId);
+  const compact = useUiStore((s) => s.widthTier === "compact");
   const go = useUiStore((s) => s.go);
   const [query, setQuery] = useState("");
   const [showNew, setShowNew] = useState(false);
@@ -69,13 +72,14 @@ export function SnippetsScreen() {
   }, [snippets, query, spaceFilter]);
 
   const run = async (id: string, command: string) => {
-    await bumpSnippet(id);
-    if (sessions.length > 0) {
-      await runCommand(command);
-      go("terminal");
-    } else {
+    const target = snippetTarget(sessions, activeId);
+    if (target.kind === "connect") {
       go("hosts");
+      return;
     }
+    await bumpSnippet(id);
+    await runCommand(command, target.sessionId);
+    go("terminal");
   };
 
   return (
@@ -135,7 +139,7 @@ export function SnippetsScreen() {
                 >
                   {copied === s.id ? "已复制 ✓" : "复制"}
                 </Button>
-                <Button variant="secondary" onClick={() => void run(s.id, s.command)}>运行</Button>
+                <Button variant="secondary" onClick={() => void run(s.id, s.command)}>{compact ? "发送" : "运行"}</Button>
               </div>
             </div>
             );
