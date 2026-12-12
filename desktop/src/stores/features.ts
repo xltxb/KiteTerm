@@ -17,6 +17,7 @@ const UNKNOWN: Features = {
   aiSummary: true,
   aiAgent: true,
   cliBridge: true,
+  teamVault: false,
   emailVerify: false,
   totpRequired: false,
   multiDevice: true,
@@ -71,6 +72,7 @@ export type FeatureName =
   | "aiSummary"
   | "aiAgent"
   | "cliBridge"
+  | "teamVault"
   | "emailVerify"
   | "totpRequired"
   | "multiDevice";

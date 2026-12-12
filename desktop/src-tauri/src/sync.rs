@@ -237,7 +237,7 @@ fn master_cipher(db: &Db, vault: &Vault) -> Result<XChaCha20Poly1305> {
     Ok(XChaCha20Poly1305::new((&mk).into()))
 }
 
-fn seal(cipher: &XChaCha20Poly1305, plain: &[u8], aad: &str) -> Result<Vec<u8>> {
+pub(crate) fn seal(cipher: &XChaCha20Poly1305, plain: &[u8], aad: &str) -> Result<Vec<u8>> {
     use chacha20poly1305::aead::AeadCore;
     let nonce = XChaCha20Poly1305::generate_nonce(&mut chacha20poly1305::aead::OsRng);
     let ct = cipher
@@ -248,7 +248,7 @@ fn seal(cipher: &XChaCha20Poly1305, plain: &[u8], aad: &str) -> Result<Vec<u8>> 
     Ok(out)
 }
 
-fn unseal(cipher: &XChaCha20Poly1305, blob: &[u8], aad: &str) -> Result<Vec<u8>> {
+pub(crate) fn unseal(cipher: &XChaCha20Poly1305, blob: &[u8], aad: &str) -> Result<Vec<u8>> {
     if blob.len() < 24 {
         return Err(AppError("密文格式错误".into()));
     }
@@ -745,11 +745,17 @@ pub struct SyncOpts {
     /// 存储不支持条件写时,manifest 是否允许降级为无条件覆盖。
     /// 个人空间允许(兼容老存储);团队空间必须禁止(设计文档「团队 manifest 禁止降级」)。
     pub allow_unconditional_manifest: bool,
+    /// 是否确保并同步身份密钥(团队空间的前提;受平台 team_vault 开关控制)
+    pub identity: bool,
 }
 
 impl SyncOpts {
     pub fn personal() -> Self {
-        SyncOpts { compact_max_age_secs: compact_max_age_secs(), allow_unconditional_manifest: true }
+        SyncOpts {
+            compact_max_age_secs: compact_max_age_secs(),
+            allow_unconditional_manifest: true,
+            identity: false,
+        }
     }
 }
 
@@ -761,7 +767,8 @@ pub async fn sync_once(db: &Db, vault: &Vault) -> Result<()> {
     let store = crate::sync_store::PresignedS3Store::new(bucket).map_err(|e| AppError(e.to_string()))?;
     #[cfg(not(mobile))]
     let store = S3Store(bucket);
-    sync_space(db, vault, &store, &prefix, &SyncOpts::personal()).await
+    let opts = SyncOpts { identity: crate::features::cached(db).team_vault, ..SyncOpts::personal() };
+    sync_space(db, vault, &store, &prefix, &opts).await
 }
 
 /// 在一个空间(对象前缀)上做一次完整推拉。存储经 `ObjectStore` 抽象,测试可换成 `MemStore`。
@@ -872,6 +879,11 @@ pub async fn sync_space(
     }
     if !manifest_saved {
         return Err(AppError("manifest 并发冲突重试仍失败".into()));
+    }
+
+    // ---- 身份密钥:随个人空间同步(团队空间的前提)----
+    if opts.identity {
+        crate::identity::ensure(db, vault, store, prefix, &cipher).await?;
     }
 
     // ---- 快照引导:先应用最新压实快照(新设备快速引导 / 补齐被压实历史)----
@@ -1502,6 +1514,110 @@ mod store_tests {
         let (a, _) = device("label-long", 1);
         set_device_label(&a, Some(&"名".repeat(100)), None).unwrap();
         assert_eq!(device_label(&a).0.chars().count(), 40);
+    }
+
+    // ---- #97 身份密钥 ----
+
+    fn with_identity() -> SyncOpts {
+        SyncOpts { identity: true, ..SyncOpts::personal() }
+    }
+
+    fn fp_of(db: &Db, v: &Vault) -> String {
+        let id = crate::identity::local(db, v).unwrap().expect("应已有身份");
+        crate::team_crypto::hex(&crate::team_crypto::fingerprint(&id.public()))
+    }
+
+    #[tokio::test]
+    async fn 身份_同账户两台设备同一指纹() {
+        let store = MemStore::new();
+        let (a, va) = device("id-a", 1);
+        let (b, vb) = device("id-b", 2);
+        sync_space(&a, &va, &store, "users/u1", &with_identity()).await.unwrap();
+        sync_space(&b, &vb, &store, "users/u1", &with_identity()).await.unwrap();
+        assert_eq!(fp_of(&a, &va), fp_of(&b, &vb));
+        // 再同步不会换身份
+        let before = fp_of(&a, &va);
+        sync_space(&a, &va, &store, "users/u1", &with_identity()).await.unwrap();
+        assert_eq!(fp_of(&a, &va), before);
+        // 远端是主密钥密文,种子不以明文出现
+        let blob = store.raw("users/u1/identity.bin").unwrap();
+        assert!(unseal(&master_cipher(&a, &va).unwrap(), &blob, "users/u1/identity.bin").is_ok());
+        assert!(unseal(&master_cipher(&a, &va).unwrap(), &blob, "users/u2/identity.bin").is_err(), "AAD 绑定路径");
+        // 本地是设备密钥密文
+        let enc = a.kv_get(crate::identity::KV_IDENTITY).unwrap().unwrap();
+        assert!(va.decrypt(&b64().decode(enc).unwrap()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn 身份_凭恢复短语在新设备恢复出同一指纹() {
+        let store = MemStore::new();
+        let (a, va) = device("id-phrase-a", 1);
+        sync_space(&a, &va, &store, "users/u1", &with_identity()).await.unwrap();
+        let phrase = recovery_phrase(&a, &va).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("kite-store-test/id-phrase-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let n = Db::open(dir).unwrap();
+        let vn = Vault::with_device_key(&[33u8; 32], &n.data_dir);
+        restore_master_from_phrase(&n, &vn, &phrase).unwrap();
+        sync_space(&n, &vn, &store, "users/u1", &with_identity()).await.unwrap();
+        assert_eq!(fp_of(&n, &vn), fp_of(&a, &va));
+    }
+
+    #[tokio::test]
+    async fn 身份_本地已有不同种子时采用远端赢家() {
+        let store = MemStore::new();
+        let (a, va) = device("id-race-a", 1);
+        let (b, vb) = device("id-race-b", 2);
+        // B 离线时先生成了自己的身份(还没上传)
+        crate::identity::generate_local(&b, &vb).unwrap();
+        let b_local = fp_of(&b, &vb);
+        sync_space(&a, &va, &store, "users/u1", &with_identity()).await.unwrap();
+        sync_space(&b, &vb, &store, "users/u1", &with_identity()).await.unwrap();
+        assert_ne!(fp_of(&a, &va), b_local);
+        assert_eq!(fp_of(&b, &vb), fp_of(&a, &va), "远端已有身份时以远端为准");
+    }
+
+    #[tokio::test]
+    async fn 身份_首建冲突时重读并采用对方() {
+        let store = MemStore::new();
+        let (a, va) = device("id-cond-a", 1);
+        let (b, vb) = device("id-cond-b", 2);
+        sync_space(&a, &va, &store, "users/u1", &with_identity()).await.unwrap();
+        // B 读时还看不到 A 的(模拟:B 的 If-None-Match 写入失败)
+        let a_fp = fp_of(&a, &va);
+        let blob = store.raw("users/u1/identity.bin").unwrap();
+        store.delete("users/u1/identity.bin").await.unwrap();
+        crate::identity::ensure_with_hook(&b, &vb, &store, "users/u1", &master_cipher(&b, &vb).unwrap(), || {
+            // B 读完「不存在」之后、写入之前,A 的对象出现
+            futures_put(&store, "users/u1/identity.bin", blob.clone());
+        })
+        .await
+        .unwrap();
+        assert_eq!(fp_of(&b, &vb), a_fp);
+    }
+
+    fn futures_put(store: &MemStore, key: &str, data: Vec<u8>) {
+        store.insert_raw(key, data);
+    }
+
+    #[tokio::test]
+    async fn 身份_远端还没有时上传本机已有的() {
+        let store = MemStore::new();
+        let (a, va) = device("id-local-first", 1);
+        crate::identity::generate_local(&a, &va).unwrap();
+        let before = fp_of(&a, &va);
+        sync_space(&a, &va, &store, "users/u1", &with_identity()).await.unwrap();
+        assert_eq!(fp_of(&a, &va), before, "不应另起一份");
+    }
+
+    #[tokio::test]
+    async fn 身份_开关关闭时不生成() {
+        let store = MemStore::new();
+        let (a, va) = device("id-off", 1);
+        sync_space(&a, &va, &store, "users/u1", &opts()).await.unwrap();
+        assert!(store.raw("users/u1/identity.bin").is_none());
+        assert!(crate::identity::local(&a, &va).unwrap().is_none());
     }
 
     #[tokio::test]

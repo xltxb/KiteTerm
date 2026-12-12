@@ -101,6 +101,7 @@ export function createTauriIpc(): KiteIpc {
     onMonitor: (cb) => sub<MonitorSample[]>("monitor://samples", cb),
 
     getSyncStatus: () => invoke("sync_status"),
+    identityInfo: () => invoke("identity_info"),
     setSyncDeviceLabel: (name, kind) => invoke("sync_set_device_label", { name, kind }),
     getSyncConfig: () => invoke("sync_get_config"),
     saveSyncConfig: (cfg) => invoke("sync_save_config", { cfg }),

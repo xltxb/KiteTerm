@@ -18,7 +18,7 @@ use crate::vault::Vault;
 ///
 /// **新增任何一处 `vault.encrypt` 落库都必须在这里登记**(表里的列则加进下面的扫描)。
 /// 漏登记不会报错,只会让那条密文在 device.key 被删掉之后永远解不开。
-const KV_ENCRYPTED: &[&str] = &["account_token_enc", "sync_mk_enc"];
+const KV_ENCRYPTED: &[&str] = &["account_token_enc", "sync_mk_enc", crate::identity::KV_IDENTITY];
 const KV_AI_KEY_PREFIX: &str = "ai_key_";
 
 fn b64() -> base64::engine::general_purpose::GeneralPurpose {
@@ -132,5 +132,28 @@ fn rewrap(vault: &Vault, blob: &[u8]) -> Rewrap {
     match vault.decrypt_current(&new_blob) {
         Ok(check) if check == plain => Rewrap::Migrated(new_blob),
         _ => Rewrap::Failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #97:身份私钥(identity_sk_enc)也必须随设备密钥迁移
+    #[test]
+    fn 身份私钥随设备密钥迁移() {
+        let dir = std::env::temp_dir().join(format!("kite-rewrap-test/id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(dir.clone()).unwrap();
+        // 先用文件密钥(将成为历史密钥)加密
+        let old = Vault::resolve(None, &dir).unwrap();
+        let enc = old.encrypt(&[1u8; 32]).unwrap();
+        db.kv_set(crate::identity::KV_IDENTITY, &b64().encode(enc)).unwrap();
+        // 换成新设备密钥,device.key 留作历史密钥
+        let v = Vault::with_device_key(&[42u8; 32], &dir);
+        assert!(v.has_legacy());
+        run(&db, &v).unwrap();
+        let now = b64().decode(db.kv_get(crate::identity::KV_IDENTITY).unwrap().unwrap()).unwrap();
+        assert_eq!(v.decrypt_current(&now).unwrap(), [1u8; 32], "应已改用当前设备密钥加密");
     }
 }

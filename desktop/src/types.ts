@@ -255,6 +255,8 @@ export interface Features {
   aiAgent: boolean;
   /** 本机接口(kite 命令行 / MCP),与 ai 取与 */
   cliBridge: boolean;
+  /** 团队空间(默认关;旧平台不下发时按关处理) */
+  teamVault: boolean;
   emailVerify: boolean;
   totpRequired: boolean;
   multiDevice: boolean;
@@ -287,6 +289,12 @@ export interface SyncStatus {
   /** 本机 device_id(后端直给)。devices 来自桶内 manifest,首次同步成功前不含本机 */
   deviceId: string;
   devices: SyncDevice[];
+}
+
+export interface IdentityInfo {
+  fingerprint: string;
+  /** 12 组 5 位数字 */
+  safetyCode: string;
 }
 
 export interface SyncDevice {

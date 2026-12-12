@@ -475,6 +475,12 @@ pub fn sync_status(state: State<AppState>) -> Result<SyncStatus> {
     sync::get_status(&state.db)
 }
 
+/// 身份卡:本机已有身份时返回指纹与安全码
+#[tauri::command]
+pub fn identity_info(state: State<AppState>) -> Result<Option<crate::identity::IdentityInfo>> {
+    crate::identity::info(&state.db, &state.vault)
+}
+
 #[tauri::command]
 pub fn sync_set_device_label(
     state: State<AppState>,

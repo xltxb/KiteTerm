@@ -278,6 +278,14 @@ impl MemStore {
     pub fn keys(&self) -> Vec<String> {
         self.objs.lock().unwrap().keys().cloned().collect()
     }
+    /// 绕过条件直接放入一个对象(测试里模拟别的设备的写入)
+    pub fn insert_raw(&self, key: &str, data: Vec<u8>) {
+        let n = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.objs.lock().unwrap().insert(
+            key.to_string(),
+            Obj { data, etag: format!("\"{n}\""), last_modified: chrono::Utc::now().to_rfc3339() },
+        );
+    }
     pub fn raw(&self, key: &str) -> Option<Vec<u8>> {
         self.objs.lock().unwrap().get(key).map(|o| o.data.clone())
     }
