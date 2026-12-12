@@ -21,6 +21,7 @@ pub mod ssh;
 #[cfg(test)]
 mod test_support;
 pub mod sync;
+pub mod sync_store;
 pub mod vault;
 
 use std::sync::Arc;
