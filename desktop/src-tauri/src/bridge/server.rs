@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use kite_bridge_proto::endpoint::{Io, Listener, Peer};
 use kite_bridge_proto::frame::{read_frame, write_frame, MAX_FRAME};
 use kite_bridge_proto::msg::{
-    self, kind, HelloParams, HelloResult, HostView, HostsListParams, HostsListResult, PairRequestParams, PairRequestResult,
+    self, kind, CommandRunParams, CommandRunResult, HelloParams, HelloResult, HostView, HostsListParams, HostsListResult, PairRequestParams, PairRequestResult,
     PairWaitResult, Request, Response, RpcError, ScreenReadParams, ScreenReadResult, SessionView, SessionsListResult,
 };
 use kite_bridge_proto::PROTOCOL;
@@ -26,6 +26,7 @@ use super::screen::{self, ConsentPrompt, ScreenPolicy, ScreenRequest, Screens, S
 use super::store;
 use crate::db::Db;
 use crate::error::Result;
+use crate::agent::AgentStepResult;
 use crate::models::SessionInfo;
 
 const DISABLED_MSG: &str = "管理员已关闭 KiteTerm 的外部工具访问";
@@ -58,6 +59,8 @@ pub trait Ui: Send + Sync + 'static {
     /// 读屏许可弹窗已失效(超时 / 客户端离开)
     fn screen_consent_closed(&self, _id: &str) {}
     fn activity_changed(&self) {}
+    /// 请前端确认终端空闲
+    fn idle_check(&self, _r: &IdleRequest) {}
 }
 
 /// 各类等待的上限
@@ -68,23 +71,62 @@ pub struct Timeouts {
     pub screen: Duration,
     /// 等用户确认读屏
     pub consent: Duration,
+    /// 等前端回答终端是否空闲
+    pub idle: Duration,
 }
 
 impl Default for Timeouts {
     fn default() -> Self {
-        Self { pair: pairing::PAIR_TIMEOUT, screen: Duration::from_secs(2), consent: Duration::from_secs(60) }
+        Self {
+            pair: pairing::PAIR_TIMEOUT,
+            screen: Duration::from_secs(2),
+            consent: Duration::from_secs(60),
+            idle: Duration::from_secs(2),
+        }
     }
 }
 
-/// 会话来源(Tauri 里是 `ssh::SessionManager`;测试里是假的)
+pub type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// 会话来源与命令执行(Tauri 里是 `ssh::SessionManager`;测试里是假的)
 pub trait SessionSource: Send + Sync + 'static {
     fn sessions(&self) -> Vec<SessionInfo>;
+    /// 远端登录 shell 能不能跑包装后的命令;`Err` 带给用户看的原因。探测本身失败按能跑处理
+    fn check_shell<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, std::result::Result<(), String>>;
+    /// 在会话终端里执行一条已判定为只读的命令(与 AI 分步执行同一条注入链路)
+    fn exec<'a>(&'a self, session_id: &'a str, step_id: &'a str, command: &'a str) -> BoxFut<'a, Result<AgentStepResult>>;
+    /// 放弃等待指明的那一步(命令可能还在跑,会话转入残留状态)
+    fn cancel(&self, session_id: &str, step_id: &str);
 }
 
 impl SessionSource for crate::ssh::SessionManager {
     fn sessions(&self) -> Vec<SessionInfo> {
         self.list()
     }
+    fn check_shell<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, std::result::Result<(), String>> {
+        Box::pin(async move {
+            match crate::agent::check_shell(self, session_id).await {
+                Err(e) if e.0.starts_with("AGENT_SHELL_UNSUPPORTED") => {
+                    Err(e.0.split_once(": ").map(|(_, m)| m.to_string()).unwrap_or(e.0))
+                }
+                _ => Ok(()),
+            }
+        })
+    }
+    fn exec<'a>(&'a self, session_id: &'a str, step_id: &'a str, command: &'a str) -> BoxFut<'a, Result<AgentStepResult>> {
+        Box::pin(crate::agent::exec_step(self, session_id, step_id, command, true, false))
+    }
+    fn cancel(&self, session_id: &str, step_id: &str) {
+        let _ = crate::agent::send_gate_control(self, session_id, crate::ssh::Ctl::AgentCancel(step_id.to_string()));
+    }
+}
+
+/// 请前端确认终端空闲(没在打字、没开全屏程序);前端调 `Bridge::idle_reply`
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct IdleRequest {
+    pub req_id: String,
+    pub session_id: String,
 }
 
 pub struct Bridge {
@@ -100,6 +142,30 @@ pub struct Bridge {
     waiters: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     /// 在线连接:客户端 id → 各连接的取消令牌
     conns: Mutex<HashMap<String, Vec<(u64, CancellationToken)>>>,
+    /// 会话占用:AI 分步任务(前端上报)与正在执行的外部命令
+    leases: Mutex<Leases>,
+    /// 等前端回答终端是否空闲:请求 id → 回执(`Err` 带不空闲的原因)
+    idle: Mutex<HashMap<String, oneshot::Sender<std::result::Result<(), String>>>>,
+    /// 已确认登录 shell 能跑包装后命令的会话(断开后作废)
+    shell_ok: Mutex<std::collections::HashSet<String>>,
+}
+
+/// 外部命令对会话的占用;离开作用域即释放
+struct LeaseGuard<'a> {
+    bridge: &'a Bridge,
+    session_id: String,
+}
+
+impl Drop for LeaseGuard<'_> {
+    fn drop(&mut self) {
+        self.bridge.leases.lock().unwrap().external.remove(&self.session_id);
+    }
+}
+
+#[derive(Default)]
+struct Leases {
+    agent: std::collections::HashSet<String>,
+    external: std::collections::HashSet<String>,
 }
 
 impl Bridge {
@@ -125,7 +191,28 @@ impl Bridge {
             gate: Mutex::new(PairGate::default()),
             waiters: Mutex::new(HashMap::new()),
             conns: Mutex::new(HashMap::new()),
+            leases: Mutex::new(Leases::default()),
+            idle: Mutex::new(HashMap::new()),
+            shell_ok: Mutex::new(std::collections::HashSet::new()),
         })
+    }
+
+    /// 前端上报 AI 分步任务开始 / 结束占用某会话
+    pub fn set_agent_lease(&self, session_id: &str, on: bool) {
+        let mut l = self.leases.lock().unwrap();
+        if on {
+            l.agent.insert(session_id.to_string());
+        } else {
+            l.agent.remove(session_id);
+        }
+    }
+
+    /// 前端回答终端是否空闲;`req_id` 不是挂起中的请求时返回 false
+    pub fn idle_reply(&self, req_id: &str, r: std::result::Result<(), String>) -> bool {
+        match self.idle.lock().unwrap().remove(req_id) {
+            Some(tx) => tx.send(r).is_ok(),
+            None => false,
+        }
     }
 
     /// 用户在弹窗里点了允许/拒绝。id 不是当前待确认的请求时返回 false。
@@ -312,6 +399,7 @@ impl Bridge {
         let r = match req.method.as_str() {
             msg::M_PING => Ok(serde_json::json!("pong")),
             msg::M_SCREEN_READ => self.read_screen(client, req, r, tok).await,
+            msg::M_COMMAND_RUN => self.run_command(client, req, r, tok).await,
             msg::M_HOSTS_LIST => self.list_hosts(req),
             msg::M_SESSIONS_LIST => Ok(json(&self.list_sessions())),
             msg::M_HELLO => {
@@ -500,6 +588,142 @@ impl Bridge {
         }))
     }
 
+    /// 会话被谁占着:`agent`(AI 分步任务)/ `external`(外部命令正在执行)
+    fn busy(&self, session_id: &str) -> Option<&'static str> {
+        let l = self.leases.lock().unwrap();
+        if l.agent.contains(session_id) {
+            Some("agent")
+        } else if l.external.contains(session_id) {
+            Some("external")
+        } else {
+            None
+        }
+    }
+
+    /// `command.run`:解析会话 → 只读判定 → 占用会话 → 检查登录 shell → 前端确认空闲 → 注入执行。
+    ///
+    /// 只认本地 `cmdguard::judge`:外部客户端没有「声明只读」这一票。需批准的命令本步一律不执行。
+    async fn run_command(
+        &self,
+        client: &store::BridgeClient,
+        req: &Request,
+        r: &mut Reader,
+        tok: &CancellationToken,
+    ) -> std::result::Result<serde_json::Value, RpcError> {
+        let p: CommandRunParams = params(req)?;
+        let command = p.command.trim();
+        if command.is_empty() {
+            return Err(RpcError::new(kind::BAD_REQUEST, "命令不能为空"));
+        }
+        let all = self.ssh_sessions();
+        {
+            let live: std::collections::HashSet<&str> =
+                all.iter().filter(|s| s.state == "connected").map(|s| s.id.as_str()).collect();
+            self.shell_ok.lock().unwrap().retain(|sid| live.contains(sid.as_str()));
+        }
+        let s = self.resolve_session(&all, &p.session)?;
+        if s.state != "connected" {
+            return Err(RpcError::new(kind::SESSION_NOT_FOUND, format!("会话 {} 当前未连接,请先在 KiteTerm 中重新连接", s.id)));
+        }
+        if let crate::cmdguard::Verdict::NeedsApproval(why) = crate::cmdguard::judge(command) {
+            return Err(RpcError::new(
+                kind::APPROVAL_REQUIRED,
+                format!("这条命令需要用户批准({why}),目前外部工具只能自动执行只读命令"),
+            ));
+        }
+
+        let _lease = self.take_lease(&s.id)?;
+        if !self.shell_ok.lock().unwrap().contains(&s.id) {
+            if let Err(m) = self.sessions.check_shell(&s.id).await {
+                return Err(RpcError::new(kind::SHELL_UNSUPPORTED, m));
+            }
+            self.shell_ok.lock().unwrap().insert(s.id.clone());
+        }
+        self.ensure_idle(&s.id, tok).await?;
+
+        let step_id = uuid::Uuid::new_v4().to_string();
+        let out = tokio::select! {
+            res = self.sessions.exec(&s.id, &step_id, command) => res,
+            _ = client_gone(r) => {
+                self.sessions.cancel(&s.id, &step_id);
+                return Err(RpcError::new(kind::BAD_REQUEST, "连接已断开"));
+            }
+            _ = tok.cancelled() => {
+                self.sessions.cancel(&s.id, &step_id);
+                return Err(RpcError::new(kind::BAD_REQUEST, "连接已断开"));
+            }
+        };
+        let res = out.map_err(|e| {
+            let m = e.0;
+            if m.starts_with("AGENT_BUSY") {
+                RpcError::new(kind::SESSION_BUSY, "上一条命令可能还在终端里运行,等它结束或在 KiteTerm 里确认终端已空闲后再试")
+            } else if m.starts_with("AGENT_NO_SESSION") || m.starts_with("AGENT_SESSION_CLOSED") || m.starts_with("AGENT_STEP_ABORTED") {
+                RpcError::new(kind::SESSION_NOT_FOUND, "会话已关闭或断开")
+            } else {
+                RpcError::new("INTERNAL", m)
+            }
+        })?;
+
+        let ended_by = serde_json::to_value(res.ended_by).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+        let outcome = match res.ended_by {
+            crate::agent::StepEnd::Exit => format!("退出码 {}", res.exit_code),
+            crate::agent::StepEnd::TimedOut => "等待超时".to_string(),
+            crate::agent::StepEnd::Interrupted => "被中断".to_string(),
+        };
+        let _ = activity::log(
+            &self.db,
+            &activity::Entry {
+                client_id: &client.id,
+                client_name: &client.name,
+                session_id: &s.id,
+                host_name: &s.host_name,
+                action: activity::ACT_COMMAND_RUN,
+                detail: &format!("{command}({outcome})"),
+            },
+        );
+        self.ui.activity_changed();
+        Ok(json(&CommandRunResult {
+            session: s.id,
+            host: s.host_name,
+            verdict: "readonly".into(),
+            exit_code: res.exit_code,
+            ended_by,
+            output: res.output,
+            truncated: res.truncated,
+        }))
+    }
+
+    /// 占用会话执行一条外部命令;AI 分步任务或另一条外部命令正占着时返回 `SESSION_BUSY`
+    fn take_lease(&self, session_id: &str) -> std::result::Result<LeaseGuard<'_>, RpcError> {
+        let mut l = self.leases.lock().unwrap();
+        if l.agent.contains(session_id) {
+            return Err(RpcError::new(kind::SESSION_BUSY, "AI 分步任务正在使用这个会话,等任务结束后再试"));
+        }
+        if !l.external.insert(session_id.to_string()) {
+            return Err(RpcError::new(kind::SESSION_BUSY, "另一条外部命令正在这个会话里执行,稍后再试"));
+        }
+        Ok(LeaseGuard { bridge: self, session_id: session_id.to_string() })
+    }
+
+    /// 请前端确认终端空闲:用户没在打字、没开全屏程序。确认不了一律当作不空闲
+    async fn ensure_idle(&self, session_id: &str, tok: &CancellationToken) -> std::result::Result<(), RpcError> {
+        let req_id = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
+        self.idle.lock().unwrap().insert(req_id.clone(), tx);
+        self.ui.idle_check(&IdleRequest { req_id: req_id.clone(), session_id: session_id.to_string() });
+        let got = tokio::select! {
+            v = rx => v.ok(),
+            _ = tokio::time::sleep(self.t.idle) => None,
+            _ = tok.cancelled() => None,
+        };
+        self.idle.lock().unwrap().remove(&req_id);
+        match got {
+            Some(Ok(())) => Ok(()),
+            Some(Err(why)) => Err(RpcError::new(kind::TERMINAL_NOT_IDLE, format!("{why},稍后再试"))),
+            None => Err(RpcError::new(kind::TERMINAL_NOT_IDLE, "KiteTerm 没有及时确认终端是否空闲,稍后再试")),
+        }
+    }
+
     /// 弹读屏许可;同时只允许一个
     async fn ask_consent(&self, client: &store::BridgeClient, s: &SessionInfo, r: &mut Reader, tok: &CancellationToken) -> Consent {
         let id = uuid::Uuid::new_v4().to_string();
@@ -550,7 +774,7 @@ impl Bridge {
             .into_iter()
             .map(|s| SessionView {
                 active: active.as_deref() == Some(s.id.as_str()),
-                busy: None,
+                busy: self.busy(&s.id).map(str::to_string),
                 id: s.id,
                 host_id: s.host_id,
                 host_name: s.host_name,
@@ -756,6 +980,7 @@ mod tests {
         Consent(ConsentPrompt),
         ConsentClosed(String),
         Activity,
+        Idle(IdleRequest),
     }
     struct TestUi(mpsc::UnboundedSender<Ev>);
     impl Ui for TestUi {
@@ -780,18 +1005,53 @@ mod tests {
         fn activity_changed(&self) {
             let _ = self.0.send(Ev::Activity);
         }
+        fn idle_check(&self, r: &IdleRequest) {
+            let _ = self.0.send(Ev::Idle(r.clone()));
+        }
     }
 
+    /// 假会话:列表可设;shell 探测结果可设;执行按队列依次给结果,队列空时一直挂着
     #[derive(Default)]
-    struct FakeSessions(Mutex<Vec<SessionInfo>>);
+    struct FakeSessions {
+        list: Mutex<Vec<SessionInfo>>,
+        shell_err: Mutex<Option<String>>,
+        shell_calls: Mutex<Vec<String>>,
+        results: Mutex<std::collections::VecDeque<std::result::Result<AgentStepResult, String>>>,
+        execs: Mutex<Vec<(String, String, String)>>,
+        cancels: Mutex<Vec<(String, String)>>,
+    }
     impl SessionSource for FakeSessions {
         fn sessions(&self) -> Vec<SessionInfo> {
-            self.0.lock().unwrap().clone()
+            self.list.lock().unwrap().clone()
+        }
+        fn check_shell<'a>(&'a self, sid: &'a str) -> BoxFut<'a, std::result::Result<(), String>> {
+            self.shell_calls.lock().unwrap().push(sid.to_string());
+            let r = self.shell_err.lock().unwrap().clone();
+            Box::pin(async move { r.map_or(Ok(()), Err) })
+        }
+        fn exec<'a>(&'a self, sid: &'a str, step: &'a str, cmd: &'a str) -> BoxFut<'a, Result<AgentStepResult>> {
+            self.execs.lock().unwrap().push((sid.into(), step.into(), cmd.into()));
+            let next = self.results.lock().unwrap().pop_front();
+            Box::pin(async move {
+                match next {
+                    Some(r) => r.map_err(crate::error::AppError),
+                    None => std::future::pending().await,
+                }
+            })
+        }
+        fn cancel(&self, sid: &str, step: &str) {
+            self.cancels.lock().unwrap().push((sid.into(), step.into()));
         }
     }
     impl FakeSessions {
         fn set(&self, v: Vec<SessionInfo>) {
-            *self.0.lock().unwrap() = v;
+            *self.list.lock().unwrap() = v;
+        }
+        fn push(&self, r: std::result::Result<AgentStepResult, String>) {
+            self.results.lock().unwrap().push_back(r);
+        }
+        fn execs(&self) -> Vec<(String, String, String)> {
+            self.execs.lock().unwrap().clone()
         }
     }
 
@@ -824,7 +1084,7 @@ mod tests {
     }
     impl Fx {
         async fn new(timeout: Duration) -> Fx {
-            Fx::with(Timeouts { pair: timeout, screen: Duration::from_millis(500), consent: Duration::from_secs(3) }).await
+            Fx::with(Timeouts { pair: timeout, screen: Duration::from_millis(500), consent: Duration::from_secs(3), idle: Duration::from_millis(500) }).await
         }
         async fn with(t: Timeouts) -> Fx {
             let dir = temp_dir("bridge-srv");
@@ -1523,7 +1783,7 @@ mod tests {
 
     #[tokio::test]
     async fn 无人确认到期返回_screen_denied_并关闭弹窗() {
-        let mut fx = Fx::with(Timeouts { pair: T, screen: Duration::from_millis(500), consent: Duration::from_millis(300) }).await;
+        let mut fx = Fx::with(Timeouts { pair: T, screen: Duration::from_millis(500), consent: Duration::from_millis(300), idle: Duration::from_millis(500) }).await;
         fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
         let (c, _) = authed(&mut fx).await;
         let task = read_bg(c, json!({"session": "s1"}));
@@ -1624,7 +1884,7 @@ mod tests {
 
     #[tokio::test]
     async fn 前端不响应时超时返回_screen_unavailable_前端报错也一样() {
-        let mut fx = Fx::with(Timeouts { pair: T, screen: Duration::from_millis(200), consent: Duration::from_secs(3) }).await;
+        let mut fx = Fx::with(Timeouts { pair: T, screen: Duration::from_millis(200), consent: Duration::from_secs(3), idle: Duration::from_millis(500) }).await;
         scr::set_policy(&fx.db, ScreenPolicy::Always).unwrap();
         fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
         let (c, _) = authed(&mut fx).await;
@@ -1761,5 +2021,336 @@ mod tests {
         let (code, _, err) = run(&["screen", "名-h3"]).await.unwrap();
         assert_eq!(code, kite_cli::exit::OTHER);
         assert!(err.contains("s3") && err.contains("s4"), "{err}");
+    }
+
+    // ---- command.run (#82) ----
+
+    fn step(code: i32, out: &str, ended: crate::agent::StepEnd) -> AgentStepResult {
+        AgentStepResult {
+            auto_ran: true,
+            verdict: "readonly".into(),
+            reason: String::new(),
+            output: out.into(),
+            exit_code: code,
+            truncated: false,
+            ended_by: ended,
+        }
+    }
+
+    fn run_bg(mut c: C, params: Value) -> tokio::task::JoinHandle<(Option<Response>, C)> {
+        tokio::spawn(async move {
+            let r = c.call(M_COMMAND_RUN, params).await;
+            (r, c)
+        })
+    }
+
+    fn run_result(r: Option<Response>) -> CommandRunResult {
+        serde_json::from_value(r.expect("应有响应").into_result().expect("应成功")).unwrap()
+    }
+
+    fn run_err(r: Option<Response>) -> RpcError {
+        r.expect("应有响应").into_result().expect_err("应为错误")
+    }
+
+    impl Fx {
+        async fn idle_req(&mut self) -> IdleRequest {
+            match self.next_screen_ev().await {
+                Ev::Idle(r) => r,
+                e => panic!("期望空闲检查,得到 {e:?}"),
+            }
+        }
+        /// 回答下一个空闲检查
+        async fn idle(&mut self, r: std::result::Result<(), String>) -> IdleRequest {
+            let q = self.idle_req().await;
+            assert!(self.bridge.idle_reply(&q.req_id, r));
+            q
+        }
+        /// 一段时间内没有空闲检查(说明没走到执行那一步)
+        async fn no_idle_req(&mut self) {
+            while let Ok(Some(e)) = tokio::time::timeout(Duration::from_millis(150), self.ev.recv()).await {
+                assert!(!matches!(e, Ev::Idle(_)), "不该发起空闲检查");
+            }
+        }
+    }
+
+    async fn run_fx() -> (Fx, C) {
+        let mut fx = Fx::new(T).await;
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
+        let (c, _) = authed(&mut fx).await;
+        (fx, c)
+    }
+
+    #[tokio::test]
+    async fn 只读命令确认空闲后自动执行_返回退出码与输出_记活动日志() {
+        let (mut fx, c) = run_fx().await;
+        fx.sessions.push(Ok(step(0, "nginx.service: active", crate::agent::StepEnd::Exit)));
+        let task = run_bg(c, json!({"session": "名-h1", "command": "systemctl status nginx"}));
+        let q = fx.idle(Ok(())).await;
+        assert_eq!(q.session_id, "s1");
+        let res = run_result(task.await.unwrap().0);
+        assert_eq!(
+            res,
+            CommandRunResult {
+                session: "s1".into(),
+                host: "名-h1".into(),
+                verdict: "readonly".into(),
+                exit_code: 0,
+                ended_by: "exit".into(),
+                output: "nginx.service: active".into(),
+                truncated: false,
+            }
+        );
+        let execs = fx.sessions.execs();
+        assert_eq!(execs.len(), 1);
+        assert_eq!((execs[0].0.as_str(), execs[0].2.as_str()), ("s1", "systemctl status nginx"));
+        let log = activity::list(&fx.db).unwrap();
+        assert_eq!(log[0].action, activity::ACT_COMMAND_RUN);
+        assert!(log[0].detail.contains("systemctl status nginx") && log[0].detail.contains("退出码 0"), "{}", log[0].detail);
+        assert!(!log[0].detail.contains("active"), "日志不存输出");
+    }
+
+    #[tokio::test]
+    async fn 失败与超时如实返回() {
+        let (mut fx, c) = run_fx().await;
+        fx.sessions.push(Ok(step(2, "ls: no such file", crate::agent::StepEnd::Exit)));
+        let task = run_bg(c, json!({"session": "s1", "command": "ls nope"}));
+        fx.idle(Ok(())).await;
+        let (r, c) = task.await.unwrap();
+        assert_eq!(run_result(r).exit_code, 2);
+
+        fx.sessions.push(Ok(step(-1, "partial", crate::agent::StepEnd::TimedOut)));
+        let task = run_bg(c, json!({"session": "s1", "command": "ls"}));
+        fx.idle(Ok(())).await;
+        let res = run_result(task.await.unwrap().0);
+        assert_eq!((res.exit_code, res.ended_by.as_str(), res.output.as_str()), (-1, "timeout", "partial"));
+        assert!(activity::list(&fx.db).unwrap()[0].detail.contains("等待超时"));
+    }
+
+    #[tokio::test]
+    async fn 需批准的命令一律不执行_返回_approval_required() {
+        let (mut fx, mut c) = run_fx().await;
+        let samples = [
+            "rm -rf /tmp/x",
+            "sudo systemctl restart nginx",
+            "echo hi > /etc/motd",
+            "ls; reboot",
+            "ls && rm a",
+            "cat $(whoami)",
+            "cat `id`",
+            "cat x(e:reboot:)",
+            "cat /etc/shadow",
+            "cat /etc/[[:alpha:]]hadow",
+            "grep -r . /root",
+            "git -c core.pager=sh log",
+            "find . -exec sh -c id \\;",
+            "head -n1 /dev/tty",
+            "systemctl show nginx",
+            "git show HEAD:.env",
+            "PAGER=sh git log",
+            "ls | sh",
+            "",
+        ];
+        for cmd in samples {
+            let e = run_err(c.call(M_COMMAND_RUN, json!({"session": "s1", "command": cmd})).await);
+            let want = if cmd.is_empty() { kind::BAD_REQUEST } else { kind::APPROVAL_REQUIRED };
+            assert_eq!(e.kind(), want, "{cmd}: {}", e.message);
+        }
+        assert!(fx.sessions.execs().is_empty(), "一条都不能执行");
+        fx.no_idle_req().await;
+    }
+
+    #[tokio::test]
+    async fn 终端不空闲时不执行_返回_terminal_not_idle() {
+        let mut fx = Fx::with(Timeouts { pair: T, screen: Duration::from_millis(500), consent: Duration::from_secs(3), idle: Duration::from_millis(300) }).await;
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
+        let (c, _) = authed(&mut fx).await;
+        let task = run_bg(c, json!({"session": "s1", "command": "ls"}));
+        fx.idle(Err("终端里有正在输入的内容".into())).await;
+        let (r, c) = task.await.unwrap();
+        let e = run_err(r);
+        assert_eq!(e.kind(), kind::TERMINAL_NOT_IDLE);
+        assert!(e.message.contains("正在输入"), "{}", e.message);
+
+        // 前端没回答:确认不了就不执行
+        let task = run_bg(c, json!({"session": "s1", "command": "ls"}));
+        let q = fx.idle_req().await;
+        let e = run_err(task.await.unwrap().0);
+        assert_eq!(e.kind(), kind::TERMINAL_NOT_IDLE);
+        assert!(!fx.bridge.idle_reply(&q.req_id, Ok(())), "超时后回答无效");
+        assert!(fx.bridge.idle.lock().unwrap().is_empty());
+        assert!(fx.sessions.execs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ai_分步任务占用会话时返回_session_busy() {
+        let (mut fx, mut c) = run_fx().await;
+        fx.bridge.set_agent_lease("s1", true);
+        let e = run_err(c.call(M_COMMAND_RUN, json!({"session": "s1", "command": "ls"})).await);
+        assert_eq!(e.kind(), kind::SESSION_BUSY);
+        assert!(e.message.contains("AI"), "{}", e.message);
+        let l: SessionsListResult = serde_json::from_value(c.call(M_SESSIONS_LIST, json!({})).await.unwrap().into_result().unwrap()).unwrap();
+        assert_eq!(l.sessions[0].busy.as_deref(), Some("agent"));
+        fx.no_idle_req().await;
+
+        fx.bridge.set_agent_lease("s1", false);
+        fx.sessions.push(Ok(step(0, "", crate::agent::StepEnd::Exit)));
+        let task = run_bg(c, json!({"session": "s1", "command": "ls"}));
+        fx.idle(Ok(())).await;
+        assert_eq!(run_result(task.await.unwrap().0).exit_code, 0);
+    }
+
+    #[tokio::test]
+    async fn 外部命令执行中_同会话再来一条返回_session_busy_列表显示占用() {
+        let (mut fx, c) = run_fx().await;
+        let _first = run_bg(c, json!({"session": "s1", "command": "ls"})); // 结果队列为空:一直挂着
+        fx.idle(Ok(())).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut c2 = fx.client().await;
+        let (tok, _) = fx.pair("另一个").await;
+        c2.hello(&tok).await.unwrap().into_result().unwrap();
+        let e = run_err(c2.call(M_COMMAND_RUN, json!({"session": "s1", "command": "ls"})).await);
+        assert_eq!(e.kind(), kind::SESSION_BUSY);
+        let l: SessionsListResult = serde_json::from_value(c2.call(M_SESSIONS_LIST, json!({})).await.unwrap().into_result().unwrap()).unwrap();
+        assert_eq!(l.sessions[0].busy.as_deref(), Some("external"));
+    }
+
+    #[tokio::test]
+    async fn 终端里上一条命令还在跑_返回_session_busy() {
+        let (mut fx, c) = run_fx().await;
+        fx.sessions.push(Err("AGENT_BUSY_STALE: 上一步的命令可能还在终端里运行。".into()));
+        let task = run_bg(c, json!({"session": "s1", "command": "ls"}));
+        fx.idle(Ok(())).await;
+        let (r, mut c) = task.await.unwrap();
+        assert_eq!(run_err(r).kind(), kind::SESSION_BUSY);
+        // 占用随之释放
+        let l: SessionsListResult = serde_json::from_value(c.call(M_SESSIONS_LIST, json!({})).await.unwrap().into_result().unwrap()).unwrap();
+        assert_eq!(l.sessions[0].busy, None);
+    }
+
+    #[tokio::test]
+    async fn 非_posix_shell_返回_shell_unsupported_探测每个会话只做一次() {
+        let (mut fx, c) = run_fx().await;
+        *fx.sessions.shell_err.lock().unwrap() = Some("远端登录 shell 不是 POSIX 系".into());
+        let task = run_bg(c, json!({"session": "s1", "command": "ls"}));
+        let (r, c) = task.await.unwrap();
+        assert_eq!(run_err(r).kind(), kind::SHELL_UNSUPPORTED);
+        assert!(fx.sessions.execs().is_empty());
+
+        *fx.sessions.shell_err.lock().unwrap() = None;
+        fx.sessions.push(Ok(step(0, "", crate::agent::StepEnd::Exit)));
+        fx.sessions.push(Ok(step(0, "", crate::agent::StepEnd::Exit)));
+        let task = run_bg(c, json!({"session": "s1", "command": "ls"}));
+        fx.idle(Ok(())).await;
+        let (r, c) = task.await.unwrap();
+        run_result(r);
+        let task = run_bg(c, json!({"session": "s1", "command": "ls"}));
+        fx.idle(Ok(())).await;
+        let (r, c) = task.await.unwrap();
+        run_result(r);
+        assert_eq!(fx.sessions.shell_calls.lock().unwrap().len(), 2, "失败一次 + 成功后不再探测");
+
+        // 断开后重连要重新探测
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "disconnected")]);
+        let mut c = c;
+        let e = run_err(c.call(M_COMMAND_RUN, json!({"session": "s1", "command": "ls"})).await);
+        assert_eq!(e.kind(), kind::SESSION_NOT_FOUND, "未连接的会话不能执行: {}", e.message);
+        fx.no_idle_req().await;
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
+        fx.sessions.push(Ok(step(0, "", crate::agent::StepEnd::Exit)));
+        let task = run_bg(c, json!({"session": "s1", "command": "ls"}));
+        fx.idle(Ok(())).await;
+        run_result(task.await.unwrap().0);
+        assert_eq!(fx.sessions.shell_calls.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn 执行中客户端断开_放弃等待这一步并释放占用() {
+        let (mut fx, c) = run_fx().await;
+        let task = run_bg(c, json!({"session": "s1", "command": "ls"}));
+        fx.idle(Ok(())).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        task.abort(); // 连接随任务一起被丢弃
+        let mut cancelled = Vec::new();
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancelled = fx.sessions.cancels.lock().unwrap().clone();
+            if !cancelled.is_empty() {
+                break;
+            }
+        }
+        let execs = fx.sessions.execs();
+        assert_eq!(cancelled, vec![("s1".to_string(), execs[0].1.clone())], "放弃的必须是正在执行的那一步");
+        assert!(fx.bridge.leases.lock().unwrap().external.is_empty());
+    }
+
+    #[tokio::test]
+    async fn 命令行_run() {
+        let mut fx = Fx::new(T).await;
+        fx.sessions.set(vec![sess("s1", "h1", "ssh", "connected")]);
+        let store = temp_dir("bridge-cli-run-store");
+        let (tok, _) = fx.pair("Codex").await;
+        kite_cli::TokenStore::file(store.clone()).set("default", &tok).unwrap();
+        let sock = fx.sock.clone();
+        let run = |args: &'static [&'static str]| {
+            let ctx = kite_cli::Ctx { endpoint: sock.clone(), store: kite_cli::TokenStore::file(store.clone()) };
+            tokio::spawn(async move {
+                let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+                let (mut o, mut e) = (Vec::new(), Vec::new());
+                let code = kite_cli::run(&args, &ctx, &mut o, &mut e).await;
+                (code, String::from_utf8(o).unwrap(), String::from_utf8(e).unwrap())
+            })
+        };
+        use crate::agent::StepEnd;
+
+        // 远端退出码原样作为 kite 的退出码,输出打到 stdout
+        fx.sessions.push(Ok(step(3, "a\nb", StepEnd::Exit)));
+        let t = run(&["run", "s1", "ls", "-la"]);
+        fx.idle(Ok(())).await;
+        let (code, out, _) = t.await.unwrap();
+        assert_eq!(code, 3);
+        assert_eq!(out, "a\nb\n");
+        assert_eq!(fx.sessions.execs().last().unwrap().2, "ls -la");
+
+        // 等待超时 → 124,并在 stderr 说明命令可能还在跑
+        fx.sessions.push(Ok(step(-1, "part", StepEnd::TimedOut)));
+        let t = run(&["run", "s1", "uptime"]);
+        fx.idle(Ok(())).await;
+        let (code, out, err) = t.await.unwrap();
+        assert_eq!(code, kite_cli::exit::TIMED_OUT);
+        assert_eq!(out, "part\n");
+        assert!(err.contains("超时"), "{err}");
+
+        // 被中断 → 130(按结束方式判断,不看远端给的退出码)
+        fx.sessions.push(Ok(step(0, "", StepEnd::Interrupted)));
+        let t = run(&["run", "s1", "uptime"]);
+        fx.idle(Ok(())).await;
+        assert_eq!(t.await.unwrap().0, kite_cli::exit::INTERRUPTED);
+
+        // --json:打印结果,退出码 0(远端退出码在 JSON 里)
+        fx.sessions.push(Ok(step(2, "x", StepEnd::Exit)));
+        let t = run(&["run", "--json", "s1", "uptime"]);
+        fx.idle(Ok(())).await;
+        let (code, out, _) = t.await.unwrap();
+        assert_eq!(code, kite_cli::exit::OK);
+        let r: CommandRunResult = serde_json::from_str(&out).unwrap();
+        assert_eq!((r.exit_code, r.output.as_str(), r.verdict.as_str()), (2, "x", "readonly"));
+
+        // 需批准 → DENIED,并说明原因
+        let (code, _, err) = run(&["run", "s1", "rm", "-rf", "/tmp/x"]).await.unwrap();
+        assert_eq!(code, kite_cli::exit::DENIED);
+        assert!(err.contains("批准"), "{err}");
+
+        // 终端不空闲 → BUSY
+        let t = run(&["run", "s1", "uptime"]);
+        fx.idle(Err("用户正在输入".into())).await;
+        let (code, _, err) = t.await.unwrap();
+        assert_eq!(code, kite_cli::exit::BUSY);
+        assert!(err.contains("用户正在输入"), "{err}");
+
+        // AI 任务占用 → BUSY
+        fx.bridge.set_agent_lease("s1", true);
+        let (code, _, err) = run(&["run", "s1", "uptime"]).await.unwrap();
+        assert_eq!(code, kite_cli::exit::BUSY);
+        assert!(err.contains("AI"), "{err}");
     }
 }

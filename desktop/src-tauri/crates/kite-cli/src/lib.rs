@@ -1,4 +1,4 @@
-//! `kite` 命令行:`pair`、`status`、`hosts`、`sessions`、`screen`;执行命令在后续步骤加入。
+//! `kite` 命令行:`pair`、`status`、`hosts`、`sessions`、`screen`、`run`。
 
 pub mod client;
 pub mod store;
@@ -27,6 +27,12 @@ pub mod exit {
     pub const PAIR_FAILED: i32 = 4;
     /// 用户拒绝 / 没有确认
     pub const DENIED: i32 = 5;
+    /// 会话被占用 / 终端不空闲,稍后再试
+    pub const BUSY: i32 = 6;
+    /// `kite run` 等待超时(命令可能还在运行),同 `timeout(1)`
+    pub const TIMED_OUT: i32 = 124;
+    /// `kite run` 的命令被中断(Ctrl-C)
+    pub const INTERRUPTED: i32 = 130;
     pub const OTHER: i32 = 1;
 }
 
@@ -49,6 +55,7 @@ pub enum Command {
     Hosts { query: Option<String>, json: bool, profile: String },
     Sessions { json: bool, profile: String },
     Screen { session: String, scrollback: u32, json: bool, profile: String },
+    Run { session: String, command: String, json: bool, profile: String },
     Help,
     Version,
 }
@@ -65,6 +72,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "hosts" => (&["--profile"], &["--json"], 1),
         "sessions" => (&["--profile"], &["--json"], 0),
         "screen" => (&["--profile", "--scrollback"], &["--json"], 1),
+        // 会话之后的参数全部属于远端命令,在下面单独处理
+        "run" => (&["--profile"], &["--json"], 1),
         other => return Err(format!("未知命令 {other}")),
     };
     let mut name = DEFAULT_NAME.to_string();
@@ -73,7 +82,23 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     let mut scrollback: u32 = 0;
     let mut pos: Vec<String> = Vec::new();
     let mut it = args[1..].iter();
+    let mut rest: Vec<String> = Vec::new();
     while let Some(arg) = it.next() {
+        if cmd == "run" && (arg == "--" || !pos.is_empty()) {
+            // `--` 之后、或已拿到会话之后:剩下的原样组成命令
+            if arg == "--" && pos.is_empty() {
+                match it.next() {
+                    Some(s) => pos.push(s.clone()),
+                    None => break,
+                }
+                continue;
+            }
+            if !(arg == "--" && rest.is_empty()) {
+                rest.push(arg.clone());
+            }
+            rest.extend(it.by_ref().cloned());
+            break;
+        }
         if !arg.starts_with('-') {
             if pos.len() == max_pos {
                 return Err(format!("{cmd} 不接受多余的参数 {arg}"));
@@ -122,6 +147,11 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             Some(session) => Command::Screen { session, scrollback, json, profile },
             None => return Err("screen 需要指定会话 id 或主机名".into()),
         },
+        "run" => match pos.pop() {
+            None => return Err("run 需要指定会话 id 或主机名".into()),
+            Some(_) if rest.is_empty() => return Err("run 需要在会话之后给出要执行的命令".into()),
+            Some(session) => Command::Run { session, command: rest.join(" "), json, profile },
+        },
         _ => Command::Status { profile },
     })
 }
@@ -133,6 +163,9 @@ pub const USAGE: &str = "用法:
   kite sessions [--json]                       列出 KiteTerm 中已打开的 SSH 会话
   kite screen <会话|主机> [--scrollback 行数] [--json]
                                                读取会话的终端屏幕(每个会话首次读取需在桌面端确认)
+  kite run [--json] <会话|主机> <命令...>
+                                               在会话终端里执行只读命令,退出码同远端命令
+                                               (超时 124、被中断 130;需批准的命令会被拒绝)
   kite --version
 
 不同工具可用不同的 --profile 分别配对(默认 default),在 KiteTerm「设置 → 外部工具」里可单独撤销。";
@@ -162,6 +195,7 @@ pub async fn run(args: &[String], ctx: &Ctx, out: &mut (dyn Write + Send), err: 
         Command::Screen { session, scrollback, json, profile } => {
             screen(ctx, &profile, session, scrollback, json, out, err).await
         }
+        Command::Run { session, command, json, profile } => run_command(ctx, &profile, session, command, json, out, err).await,
     }
 }
 
@@ -205,6 +239,8 @@ fn call_failed(err: &mut (dyn Write + Send), e: CallError) -> i32 {
                 kind::BRIDGE_DISABLED => ("管理员已关闭 KiteTerm 的外部工具访问。".to_string(), exit::UNAVAILABLE),
                 kind::SCREEN_DENIED => (e.message.clone(), exit::DENIED),
                 kind::SCREEN_UNAVAILABLE => (e.message.clone(), exit::UNAVAILABLE),
+                kind::APPROVAL_REQUIRED => (e.message.clone(), exit::DENIED),
+                kind::SESSION_BUSY | kind::TERMINAL_NOT_IDLE => (e.message.clone(), exit::BUSY),
                 _ => (e.message.clone(), exit::OTHER),
             };
             let _ = writeln!(err, "kite: {msg}");
@@ -397,6 +433,43 @@ async fn screen(
     exit::OK
 }
 
+async fn run_command(
+    ctx: &Ctx,
+    profile: &str,
+    session: String,
+    command: String,
+    as_json: bool,
+    out: &mut (dyn Write + Send),
+    err: &mut (dyn Write + Send),
+) -> i32 {
+    use kite_bridge_proto::msg::{CommandRunParams, CommandRunResult, M_COMMAND_RUN};
+    let params = CommandRunParams { session, command, reason: None };
+    let r: CommandRunResult = match call_authed(ctx, profile, M_COMMAND_RUN, json(&params), err).await {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    if as_json {
+        return print_json(out, &r);
+    }
+    if !r.output.is_empty() {
+        let _ = writeln!(out, "{}", r.output);
+    }
+    if r.truncated {
+        let _ = writeln!(err, "kite: 输出过长,只保留了最后一部分");
+    }
+    match r.ended_by.as_str() {
+        "timeout" => {
+            let _ = writeln!(err, "kite: 等待超时,命令可能还在终端里运行");
+            exit::TIMED_OUT
+        }
+        "interrupted" => {
+            let _ = writeln!(err, "kite: 命令被中断");
+            exit::INTERRUPTED
+        }
+        _ => r.exit_code,
+    }
+}
+
 fn json<T: serde::Serialize>(v: &T) -> serde_json::Value {
     serde_json::to_value(v).unwrap_or(serde_json::Value::Null)
 }
@@ -491,6 +564,25 @@ mod tests {
         assert!(parse(&a(&["screen", "s1", "--scrollback", "2001"])).is_err(), "上限 2000");
         assert!(parse(&a(&["screen", "s1", "--scrollback", "-1"])).is_err());
         assert!(parse(&a(&["hosts", "--scrollback", "1"])).is_err(), "只有 screen 接受 --scrollback");
+    }
+
+    #[test]
+    fn 解析_run_会话之后的参数原样组成命令() {
+        let d = DEFAULT_PROFILE.to_string();
+        let r = |s: &str, c: &str, j: bool, p: &str| Ok(Command::Run { session: s.into(), command: c.into(), json: j, profile: p.into() });
+        assert_eq!(parse(&a(&["run", "web-1", "uptime"])), r("web-1", "uptime", false, &d));
+        // 会话之后的 -la、--json 都属于远端命令,不是 kite 的参数
+        assert_eq!(parse(&a(&["run", "web-1", "ls", "-la", "/var/log"])), r("web-1", "ls -la /var/log", false, &d));
+        assert_eq!(parse(&a(&["run", "--json", "--profile", "claude", "s1", "jq", "--json"])), r("s1", "jq --json", true, "claude"));
+        assert_eq!(parse(&a(&["run", "s1", "--", "df", "-h"])), r("s1", "df -h", false, &d));
+        assert_eq!(parse(&a(&["run", "--", "s1", "df"])), r("s1", "df", false, &d));
+        // 整条命令作为一个参数也可以
+        assert_eq!(parse(&a(&["run", "s1", "ps aux | head"])), r("s1", "ps aux | head", false, &d));
+        assert!(parse(&a(&["run"])).is_err(), "缺会话");
+        assert!(parse(&a(&["run", "s1"])).unwrap_err().contains("命令"), "缺命令");
+        assert!(parse(&a(&["run", "s1", "--"])).is_err(), "-- 之后没有命令");
+        assert!(parse(&a(&["run", "--bogus", "s1", "ls"])).is_err());
+        assert!(parse(&a(&["run", "--scrollback", "1", "s1", "ls"])).is_err());
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use tauri::{AppHandle, Emitter, State};
 
 use super::activity::{self, Activity};
 use super::screen::{self, ConsentPrompt, ScreenPolicy, ScreenRequest, Snapshot};
-use super::server::{PairPrompt, Ui};
+use super::server::{IdleRequest, PairPrompt, Ui};
 use super::{store, BridgeService, BridgeStatus};
 use crate::error::Result;
 
@@ -18,6 +18,7 @@ pub const EV_SCREEN_REQUEST: &str = "bridge://screen-request";
 pub const EV_SCREEN_CONSENT: &str = "bridge://screen-consent";
 pub const EV_SCREEN_CONSENT_CLOSED: &str = "bridge://screen-consent-closed";
 pub const EV_ACTIVITY_CHANGED: &str = "bridge://activity-changed";
+pub const EV_IDLE_CHECK: &str = "bridge://idle-check";
 
 pub struct TauriUi(pub AppHandle);
 
@@ -42,6 +43,9 @@ impl Ui for TauriUi {
     }
     fn activity_changed(&self) {
         let _ = self.0.emit(EV_ACTIVITY_CHANGED, ());
+    }
+    fn idle_check(&self, r: &IdleRequest) {
+        let _ = self.0.emit(EV_IDLE_CHECK, r);
     }
 }
 
@@ -111,6 +115,18 @@ pub fn bridge_activity(svc: Svc<'_>) -> Result<Vec<Activity>> {
 }
 
 /// 前端切换标签时上报当前活动会话(`list_sessions` 的 `active`)
+/// 前端回答终端是否空闲;`error` 为不空闲的原因,为空表示空闲
+#[tauri::command]
+pub fn bridge_idle_reply(svc: Svc<'_>, req_id: String, error: Option<String>) -> bool {
+    svc.bridge().idle_reply(&req_id, error.map_or(Ok(()), Err))
+}
+
+/// AI 分步任务开始 / 结束占用某会话:占用期间外部命令一律 `SESSION_BUSY`
+#[tauri::command]
+pub fn bridge_set_lease(svc: Svc<'_>, session_id: String, on: bool) {
+    svc.bridge().set_agent_lease(&session_id, on);
+}
+
 #[tauri::command]
 pub fn bridge_set_active_session(svc: Svc<'_>, id: Option<String>) {
     svc.bridge().set_active(id);

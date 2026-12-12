@@ -157,6 +157,11 @@ export interface KiteIpc {
   bridgeScreenConsentRespond(id: string, allow: boolean): Promise<boolean>;
   bridgeSetScreenPolicy(policy: "ask" | "always"): Promise<BridgeStatus>;
   bridgeActivity(): Promise<BridgeActivity[]>;
+  /** 空闲检查应答:error 为 null 表示终端空闲 */
+  bridgeIdleReply(reqId: string, error: string | null): Promise<unknown>;
+  /** 上报 AI 分步任务占用会话(外部工具这时不能在该会话执行命令) */
+  bridgeSetLease(sessionId: string, on: boolean): Promise<void>;
+  onBridgeIdleCheck(cb: (r: import("@/lib/bridgeIdle").IdleRequest) => void): Unsubscribe;
   onBridgeScreenRequest(cb: (r: import("@/lib/bridgeScreen").ScreenRequest) => void): Unsubscribe;
   onBridgeScreenConsent(cb: (p: import("@/lib/bridgePair").ConsentPrompt) => void): Unsubscribe;
   onBridgeScreenConsentClosed(cb: (id: string) => void): Unsubscribe;

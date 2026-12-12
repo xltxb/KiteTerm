@@ -3,7 +3,8 @@ import { Eye } from "lucide-react";
 import { ipc } from "@/ipc";
 import { createConsentPrompts } from "@/lib/bridgePair";
 import { handleScreenRequest } from "@/lib/bridgeScreen";
-import { getTerminal } from "@/stores/session";
+import { handleIdleRequest } from "@/lib/bridgeIdle";
+import { getTerminal, idleProbe } from "@/stores/session";
 import { useBridgeReadStore } from "@/stores/bridgeRead";
 import { Button } from "@/components/ui";
 
@@ -16,12 +17,14 @@ export function BridgeScreenDialog() {
     const a = ipc.onBridgeScreenRequest((r) =>
       void handleScreenRequest(r, getTerminal, ipc.bridgeScreenReply.bind(ipc), useBridgeReadStore.getState().flash),
     );
+    const d = ipc.onBridgeIdleCheck((r) => void handleIdleRequest(r, idleProbe, ipc.bridgeIdleReply.bind(ipc)));
     const b = ipc.onBridgeScreenConsent((p) => prompts.request(p));
     const c = ipc.onBridgeScreenConsentClosed((id) => prompts.closed(id));
     return () => {
       a();
       b();
       c();
+      d();
     };
   }, [prompts]);
 
