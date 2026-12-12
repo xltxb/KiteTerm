@@ -166,7 +166,7 @@ mod tests {
         fn check_shell<'a>(&'a self, _: &'a str) -> server::BoxFut<'a, std::result::Result<(), String>> {
             Box::pin(async { Ok(()) })
         }
-        fn exec<'a>(&'a self, _: &'a str, _: &'a str, _: &'a str) -> server::BoxFut<'a, crate::error::Result<crate::agent::AgentStepResult>> {
+        fn exec<'a>(&'a self, _: &'a str, _: &'a str, _: &'a str, _: bool) -> server::BoxFut<'a, crate::error::Result<crate::agent::AgentStepResult>> {
             Box::pin(async { Err(crate::error::AppError("没有会话".into())) })
         }
         fn cancel(&self, _: &str, _: &str) {}

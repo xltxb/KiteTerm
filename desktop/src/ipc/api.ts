@@ -161,6 +161,12 @@ export interface KiteIpc {
   bridgeIdleReply(reqId: string, error: string | null): Promise<unknown>;
   /** 上报 AI 分步任务占用会话(外部工具这时不能在该会话执行命令) */
   bridgeSetLease(sessionId: string, on: boolean): Promise<void>;
+  /** 审批弹窗的回复:只有审批 id,执行的是后端登记时的命令原文 */
+  bridgeApprovalRespond(id: string, approve: boolean): Promise<boolean>;
+  onBridgeApprovalRequest(cb: (p: import("@/lib/bridgeApproval").ApprovalPrompt) => void): Unsubscribe;
+  onBridgeApprovalClosed(cb: (id: string) => void): Unsubscribe;
+  /** 外部命令被放弃等待,可能还在运行 */
+  onBridgeTerminalStale(cb: (sessionId: string) => void): Unsubscribe;
   onBridgeIdleCheck(cb: (r: import("@/lib/bridgeIdle").IdleRequest) => void): Unsubscribe;
   onBridgeScreenRequest(cb: (r: import("@/lib/bridgeScreen").ScreenRequest) => void): Unsubscribe;
   onBridgeScreenConsent(cb: (p: import("@/lib/bridgePair").ConsentPrompt) => void): Unsubscribe;

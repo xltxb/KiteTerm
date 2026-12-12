@@ -286,7 +286,7 @@ async fn 外部工具经桥接接口执行只读命令_断开时放弃等待转�
     // 测试服务端不接 exec 通道,探测拿不到结果时按「支持」处理
     assert_eq!(src.check_shell(SID).await, Ok(()));
 
-    let r = tokio::time::timeout(Duration::from_secs(20), src.exec(SID, "x1", "cat b.txt")).await.unwrap().unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(20), src.exec(SID, "x1", "cat b.txt", false)).await.unwrap().unwrap();
     assert!(r.auto_ran, "外部工具只走自动执行");
     assert_eq!((r.exit_code, r.ended_by), (0, StepEnd::Exit));
     assert!(r.output.contains("bridge-ok"), "{:?}", r.output);
@@ -298,14 +298,26 @@ async fn 外部工具经桥接接口执行只读命令_断开时放弃等待转�
         SID.into(),
         SessionEntry { info: info(), ctl: fx.ctl.clone(), handle: None, recorder: Arc::new(Mutex::new(None)) },
     );
-    let bg = tokio::spawn(async move { SessionSource::exec(&mgr2, SID, "x2", "cat pipe").await });
+    let bg = tokio::spawn(async move { SessionSource::exec(&mgr2, SID, "x2", "cat pipe", false).await });
     tokio::time::sleep(Duration::from_millis(400)).await;
     src.cancel(SID, "x2");
     let r = tokio::time::timeout(Duration::from_secs(5), bg).await.expect("cancel 后应立即返回").unwrap();
     assert!(r.is_err() || r.as_ref().unwrap().ended_by != StepEnd::Exit, "{r:?}");
 
     // cat 还在跑:下一条必须被拒绝
-    let e = src.exec(SID, "x3", "ls").await.unwrap_err();
+    let e = src.exec(SID, "x3", "ls", false).await.unwrap_err();
     assert!(e.0.starts_with("AGENT_BUSY_STALE"), "{}", e.0);
     feed(&pipe, "late\n");
+}
+
+/// 外部工具的命令经用户批准后:按批准步骤执行 —— 不受自动步骤的时限约束(由桥上的总时限兜底)
+#[tokio::test]
+async fn 外部工具批准的命令按批准步骤执行_不受自动步骤时限() {
+    use crate::bridge::server::SessionSource;
+    let fx = Fx::new("agent-e2e-bridge-approved", AgentGate::with_auto_timeout(Duration::from_millis(400))).await;
+    let src: &dyn SessionSource = &fx.mgr;
+    let r = tokio::time::timeout(Duration::from_secs(20), src.exec(SID, "a1", "sleep 1; echo done", true)).await.unwrap().unwrap();
+    assert!(!r.auto_ran, "批准的步骤不是自动执行");
+    assert_eq!((r.exit_code, r.ended_by), (0, StepEnd::Exit), "{:?}", r.output);
+    assert!(r.output.contains("done"), "{:?}", r.output);
 }

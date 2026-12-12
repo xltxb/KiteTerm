@@ -107,6 +107,7 @@ pub fn run() {
             bridge::commands::bridge_set_active_session,
             bridge::commands::bridge_screen_reply,
             bridge::commands::bridge_idle_reply,
+            bridge::commands::bridge_approval_respond,
             bridge::commands::bridge_set_lease,
             bridge::commands::bridge_screen_consent_respond,
             bridge::commands::bridge_set_screen_policy,

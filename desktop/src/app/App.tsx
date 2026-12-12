@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { BridgePairDialog } from "@/components/BridgePairDialog";
 import { BridgeScreenDialog } from "@/components/BridgeScreenDialog";
+import { BridgeApprovalDialog } from "@/components/BridgeApprovalDialog";
 import { ipc } from "@/ipc";
 import { Sidebar } from "./Sidebar";
 import { CommandPalette } from "./CommandPalette";
@@ -128,6 +129,7 @@ export function App() {
       <CommandPalette />
       <BridgePairDialog />
       <BridgeScreenDialog />
+      <BridgeApprovalDialog />
     </div>
   );
 }

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { BridgeStaleHint } from "@/components/BridgeStaleHint";
 import {
   AlertTriangle,
   AlignLeft,
@@ -238,6 +239,7 @@ export function TerminalScreen() {
                 </div>
               )}
               <TransferHint sessionId={active.id} />
+              <BridgeStaleHint sessionId={active.id} />
               {searchOpen && <SearchBar sessionId={active.id} onClose={() => setSearchOpen(false)} />}
               {cmdOn && <AiFab sessionId={active.id} onOpenEmpty={() => setCmdBarOpen(true)} />}
             </>

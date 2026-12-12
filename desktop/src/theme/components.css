@@ -1176,3 +1176,6 @@
   cursor: pointer;
   box-shadow: var(--shadow-xl);
 }
+
+/* 外部命令可能仍在运行 (#83):与失败提示同位置,换成警示色;两者同时出现时错开 */
+.bridge-stale-hint { background: var(--warning-subtle); color: var(--warning-text); bottom: 48px; }

@@ -14,6 +14,8 @@ pub const DEFAULT_PROFILE: &str = "default";
 pub const DEFAULT_NAME: &str = "kite 命令行";
 /// 读屏回滚行数上限(与桌面端一致)
 pub const MAX_SCROLLBACK: u32 = 2000;
+/// 需批准命令的等待上限(秒,与桌面端一致)
+pub const MAX_APPROVAL_SEC: u32 = 600;
 
 /// 退出码
 pub mod exit {
@@ -55,7 +57,7 @@ pub enum Command {
     Hosts { query: Option<String>, json: bool, profile: String },
     Sessions { json: bool, profile: String },
     Screen { session: String, scrollback: u32, json: bool, profile: String },
-    Run { session: String, command: String, json: bool, profile: String },
+    Run { session: String, command: String, json: bool, profile: String, timeout: Option<u32> },
     Help,
     Version,
 }
@@ -73,13 +75,14 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "sessions" => (&["--profile"], &["--json"], 0),
         "screen" => (&["--profile", "--scrollback"], &["--json"], 1),
         // 会话之后的参数全部属于远端命令,在下面单独处理
-        "run" => (&["--profile"], &["--json"], 1),
+        "run" => (&["--profile", "--timeout"], &["--json"], 1),
         other => return Err(format!("未知命令 {other}")),
     };
     let mut name = DEFAULT_NAME.to_string();
     let mut profile = DEFAULT_PROFILE.to_string();
     let mut json = false;
     let mut scrollback: u32 = 0;
+    let mut timeout: Option<u32> = None;
     let mut pos: Vec<String> = Vec::new();
     let mut it = args[1..].iter();
     let mut rest: Vec<String> = Vec::new();
@@ -130,6 +133,15 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                     .filter(|n| *n <= MAX_SCROLLBACK)
                     .ok_or_else(|| format!("--scrollback 需要 0–{MAX_SCROLLBACK} 的整数"))?;
             }
+            "--timeout" => {
+                timeout = Some(
+                    value
+                        .parse()
+                        .ok()
+                        .filter(|n| (1..=MAX_APPROVAL_SEC).contains(n))
+                        .ok_or_else(|| format!("--timeout 需要 1–{MAX_APPROVAL_SEC} 的整数(秒)"))?,
+                );
+            }
             _ => profile = value,
         }
     }
@@ -150,7 +162,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "run" => match pos.pop() {
             None => return Err("run 需要指定会话 id 或主机名".into()),
             Some(_) if rest.is_empty() => return Err("run 需要在会话之后给出要执行的命令".into()),
-            Some(session) => Command::Run { session, command: rest.join(" "), json, profile },
+            Some(session) => Command::Run { session, command: rest.join(" "), json, profile, timeout },
         },
         _ => Command::Status { profile },
     })
@@ -163,9 +175,10 @@ pub const USAGE: &str = "用法:
   kite sessions [--json]                       列出 KiteTerm 中已打开的 SSH 会话
   kite screen <会话|主机> [--scrollback 行数] [--json]
                                                读取会话的终端屏幕(每个会话首次读取需在桌面端确认)
-  kite run [--json] <会话|主机> <命令...>
-                                               在会话终端里执行只读命令,退出码同远端命令
-                                               (超时 124、被中断 130;需批准的命令会被拒绝)
+  kite run [--json] [--timeout 秒] <会话|主机> <命令...>
+                                               在会话终端里执行命令,退出码同远端命令(超时 124、中断 130)。
+                                               只读命令自动执行;其余需在桌面端批准,--timeout 为等批准加执行的
+                                               总上限(默认 120,最大 600),拒绝或超时退出码 5
   kite --version
 
 不同工具可用不同的 --profile 分别配对(默认 default),在 KiteTerm「设置 → 外部工具」里可单独撤销。";
@@ -195,7 +208,9 @@ pub async fn run(args: &[String], ctx: &Ctx, out: &mut (dyn Write + Send), err: 
         Command::Screen { session, scrollback, json, profile } => {
             screen(ctx, &profile, session, scrollback, json, out, err).await
         }
-        Command::Run { session, command, json, profile } => run_command(ctx, &profile, session, command, json, out, err).await,
+        Command::Run { session, command, json, profile, timeout } => {
+            run_command(ctx, &profile, session, command, timeout, json, out, err).await
+        }
     }
 }
 
@@ -239,7 +254,8 @@ fn call_failed(err: &mut (dyn Write + Send), e: CallError) -> i32 {
                 kind::BRIDGE_DISABLED => ("管理员已关闭 KiteTerm 的外部工具访问。".to_string(), exit::UNAVAILABLE),
                 kind::SCREEN_DENIED => (e.message.clone(), exit::DENIED),
                 kind::SCREEN_UNAVAILABLE => (e.message.clone(), exit::UNAVAILABLE),
-                kind::APPROVAL_REQUIRED => (e.message.clone(), exit::DENIED),
+                kind::APPROVAL_REQUIRED | kind::APPROVAL_DENIED | kind::APPROVAL_TIMEOUT => (e.message.clone(), exit::DENIED),
+                kind::RATE_LIMITED => (e.message.clone(), exit::BUSY),
                 kind::SESSION_BUSY | kind::TERMINAL_NOT_IDLE => (e.message.clone(), exit::BUSY),
                 _ => (e.message.clone(), exit::OTHER),
             };
@@ -433,17 +449,19 @@ async fn screen(
     exit::OK
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_command(
     ctx: &Ctx,
     profile: &str,
     session: String,
     command: String,
+    timeout: Option<u32>,
     as_json: bool,
     out: &mut (dyn Write + Send),
     err: &mut (dyn Write + Send),
 ) -> i32 {
     use kite_bridge_proto::msg::{CommandRunParams, CommandRunResult, M_COMMAND_RUN};
-    let params = CommandRunParams { session, command, reason: None };
+    let params = CommandRunParams { session, command, reason: None, timeout_sec: timeout };
     let r: CommandRunResult = match call_authed(ctx, profile, M_COMMAND_RUN, json(&params), err).await {
         Ok(r) => r,
         Err(code) => return code,
@@ -569,7 +587,7 @@ mod tests {
     #[test]
     fn 解析_run_会话之后的参数原样组成命令() {
         let d = DEFAULT_PROFILE.to_string();
-        let r = |s: &str, c: &str, j: bool, p: &str| Ok(Command::Run { session: s.into(), command: c.into(), json: j, profile: p.into() });
+        let r = |s: &str, c: &str, j: bool, p: &str| Ok(Command::Run { session: s.into(), command: c.into(), json: j, profile: p.into(), timeout: None });
         assert_eq!(parse(&a(&["run", "web-1", "uptime"])), r("web-1", "uptime", false, &d));
         // 会话之后的 -la、--json 都属于远端命令,不是 kite 的参数
         assert_eq!(parse(&a(&["run", "web-1", "ls", "-la", "/var/log"])), r("web-1", "ls -la /var/log", false, &d));
@@ -583,6 +601,28 @@ mod tests {
         assert!(parse(&a(&["run", "s1", "--"])).is_err(), "-- 之后没有命令");
         assert!(parse(&a(&["run", "--bogus", "s1", "ls"])).is_err());
         assert!(parse(&a(&["run", "--scrollback", "1", "s1", "ls"])).is_err());
+    }
+
+    #[test]
+    fn 解析_run_的_timeout() {
+        let d = DEFAULT_PROFILE.to_string();
+        assert_eq!(
+            parse(&a(&["run", "--timeout", "300", "s1", "rm", "a"])),
+            Ok(Command::Run { session: "s1".into(), command: "rm a".into(), json: false, profile: d.clone(), timeout: Some(300) })
+        );
+        assert_eq!(
+            parse(&a(&["run", "--timeout=600", "s1", "ls"])),
+            Ok(Command::Run { session: "s1".into(), command: "ls".into(), json: false, profile: d.clone(), timeout: Some(600) })
+        );
+        for bad in ["0", "601", "x", "-1"] {
+            assert!(parse(&a(&["run", "--timeout", bad, "s1", "ls"])).is_err(), "{bad}");
+        }
+        assert!(parse(&a(&["screen", "--timeout", "5", "s1"])).is_err(), "只有 run 接受 --timeout");
+        // 会话之后的 --timeout 属于远端命令
+        assert_eq!(
+            parse(&a(&["run", "s1", "timeout", "--timeout", "5"])),
+            Ok(Command::Run { session: "s1".into(), command: "timeout --timeout 5".into(), json: false, profile: d, timeout: None })
+        );
     }
 
     #[tokio::test]
