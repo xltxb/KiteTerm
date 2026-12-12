@@ -1,6 +1,7 @@
-//! `kite` 命令行:`pair`、`status`、`hosts`、`sessions`、`screen`、`run`。
+//! `kite` 命令行:`pair`、`status`、`hosts`、`sessions`、`screen`、`run`、`mcp`。
 
 pub mod client;
+pub mod mcp;
 pub mod store;
 
 use std::io::Write;
@@ -58,6 +59,7 @@ pub enum Command {
     Sessions { json: bool, profile: String },
     Screen { session: String, scrollback: u32, json: bool, profile: String },
     Run { session: String, command: String, json: bool, profile: String, timeout: Option<u32> },
+    Mcp { profile: String },
     Help,
     Version,
 }
@@ -76,6 +78,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "screen" => (&["--profile", "--scrollback"], &["--json"], 1),
         // 会话之后的参数全部属于远端命令,在下面单独处理
         "run" => (&["--profile", "--timeout"], &["--json"], 1),
+        "mcp" => (&["--profile"], &[], 0),
         other => return Err(format!("未知命令 {other}")),
     };
     let mut name = DEFAULT_NAME.to_string();
@@ -155,6 +158,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "pair" => Command::Pair { name, profile },
         "hosts" => Command::Hosts { query: pos.pop(), json, profile },
         "sessions" => Command::Sessions { json, profile },
+        "mcp" => Command::Mcp { profile },
         "screen" => match pos.pop() {
             Some(session) => Command::Screen { session, scrollback, json, profile },
             None => return Err("screen 需要指定会话 id 或主机名".into()),
@@ -179,6 +183,7 @@ pub const USAGE: &str = "用法:
                                                在会话终端里执行命令,退出码同远端命令(超时 124、中断 130)。
                                                只读命令自动执行;其余需在桌面端批准,--timeout 为等批准加执行的
                                                总上限(默认 120,最大 600),拒绝或超时退出码 5
+  kite mcp [--profile 配置名]                  作为 MCP 服务端运行(由 Claude Code / Codex / OpenCode 等以 stdio 启动)
   kite --version
 
 不同工具可用不同的 --profile 分别配对(默认 default),在 KiteTerm「设置 → 外部工具」里可单独撤销。";
@@ -208,6 +213,10 @@ pub async fn run(args: &[String], ctx: &Ctx, out: &mut (dyn Write + Send), err: 
         Command::Screen { session, scrollback, json, profile } => {
             screen(ctx, &profile, session, scrollback, json, out, err).await
         }
+        Command::Mcp { .. } => {
+            let _ = writeln!(err, "kite: kite mcp 需由 MCP 客户端(Claude Code / Codex / OpenCode 等)以 stdio 方式启动");
+            exit::USAGE
+        }
         Command::Run { session, command, json, profile, timeout } => {
             run_command(ctx, &profile, session, command, timeout, json, out, err).await
         }
@@ -223,7 +232,7 @@ fn unavailable(ctx: &Ctx, err: &mut (dyn Write + Send), e: &std::io::Error) -> i
     exit::UNAVAILABLE
 }
 
-fn profile_flag(profile: &str) -> String {
+pub(crate) fn profile_flag(profile: &str) -> String {
     if profile == DEFAULT_PROFILE {
         String::new()
     } else {

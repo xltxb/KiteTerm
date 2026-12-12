@@ -16,7 +16,7 @@ path = "src/main.rs"
 kite-bridge-proto = { path = "../kite-bridge-proto" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "macros", "io-util", "net", "time"] }
+tokio = { version = "1", features = ["rt", "macros", "io-util", "io-std", "net", "time", "sync"] }
 dirs = "6"
 
 # 令牌存 macOS 钥匙串 / Windows 凭据管理器;其他平台(以及 KITE_CLI_NO_KEYCHAIN=1)存文件
