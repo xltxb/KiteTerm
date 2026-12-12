@@ -177,6 +177,8 @@ pub fn run() {
             commands::team_invite,
             commands::team_join,
             commands::team_move_entity,
+            commands::team_remove_member,
+            commands::team_fp_alerts,
             commands::sync_get_config,
             commands::sync_save_config,
             commands::sync_now,

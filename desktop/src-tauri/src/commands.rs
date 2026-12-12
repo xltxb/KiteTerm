@@ -513,6 +513,18 @@ pub async fn team_join(state: State<'_, AppState>, link: String) -> Result<crate
     sync::team_join(&state.db, &state.vault, &link).await
 }
 
+/// 移除成员:平台撤权后轮换团队密钥并强制压实
+#[tauri::command]
+pub async fn team_remove_member(state: State<'_, AppState>, tid: String, uid: String) -> Result<()> {
+    sync::team_remove_member(&state.db, &state.vault, &tid, &uid).await
+}
+
+/// 身份指纹与本机固定值不一致的成员(红色告警)
+#[tauri::command]
+pub fn team_fp_alerts(state: State<AppState>, tid: String) -> Result<Vec<String>> {
+    crate::team_sync::fp_alerts(&state.db, &tid)
+}
+
 /// 把主机 / 密钥 / 片段移到另一个空间(个人 ↔ 团队),返回新 id
 #[tauri::command]
 pub fn team_move_entity(state: State<AppState>, entity: String, id: String, target: String) -> Result<String> {

@@ -142,6 +142,10 @@ pub trait TeamPlatform: Sync {
     fn identities(&self, tid: &str) -> impl Future<Output = Result<Vec<PlatformIdentity>>> + Send;
     /// 管理员封装完成后调用:平台开始给该成员签发团队凭据
     fn activate(&self, tid: &str, uid: &str, ver: u32) -> impl Future<Output = Result<()>> + Send;
+    /// 先平台撤权(停止签发团队凭据,团队标记 rotationPending),再由客户端轮换
+    fn remove_member(&self, tid: &str, uid: &str) -> impl Future<Output = Result<()>> + Send;
+    /// 轮换并强制压实完成:平台清掉 rotationPending
+    fn rotation_complete(&self, tid: &str, ver: u32) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// 本人:平台账号 uid + 身份密钥
@@ -185,6 +189,15 @@ fn load_team_key(db: &Db, vault: &Vault, tid: &str, ver: u32) -> Option<[u8; 32]
 
 fn admins_kv(tid: &str) -> String {
     format!("team_admins_{tid}")
+}
+
+fn fp_alerts_kv(tid: &str) -> String {
+    format!("team_fp_alerts_{tid}")
+}
+
+/// 平台上身份指纹与本机固定值不一致的成员(团队页红色告警;这些成员不会收到新的团队密钥)
+pub fn fp_alerts(db: &Db, tid: &str) -> Result<Vec<String>> {
+    Ok(db.kv_get(&fp_alerts_kv(tid))?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default())
 }
 
 fn hint_kv(tid: &str) -> String {
@@ -264,7 +277,9 @@ async fn fetch_key(
     tid: &str,
     ver: u32,
     admins: &[(String, IdentityPub)],
-) -> Result<Option<[u8; 32]>> {
+) -> Result<Vec<[u8; 32]>> {
+    let _ = (db, vault);
+    let mut out = Vec::new();
     let prefix = keyring_prefix(tid);
     let listing = store.list(&prefix).await.map_err(|e| err(format!("列举团队信封失败: {e}")))?;
     let suffix = format!("/{}.bin", me.uid);
@@ -278,12 +293,12 @@ async fn fetch_key(
         if env.ver != ver {
             continue;
         }
+        // 并发轮换的输家也会留下同版本的信封(不同 kid):全部交给调用方,以能解开 manifest 的为准
         if let Ok(key) = open_envelope(&env, me.id, me.uid, &obj.key, admins, ver) {
-            save_team_key(db, vault, tid, ver, &key)?;
-            return Ok(Some(key));
+            out.push(key);
         }
     }
-    Ok(None)
+    Ok(out)
 }
 
 /// 读并验证 manifest。还没有发给自己的信封时返回 None(等待管理员确认)。
@@ -303,15 +318,36 @@ async fn read_manifest(
     };
     let ver = team_version(&blob).ok_or_else(|| err("团队 manifest 格式不对"))?;
     let ids = platform.identities(tid).await?;
+    // 指纹与本机固定值不一致的成员:每次重算,核对后告警自然消失
+    let mut changed = Vec::new();
+    for pi in &ids {
+        if matches!(db.pin_get(tid, &pi.uid)?, Some((fp, _)) if fp != pi.fp) {
+            changed.push(pi.uid.clone());
+        }
+    }
+    changed.sort();
+    db.kv_set(&fp_alerts_kv(tid), &serde_json::to_string(&changed)?)?;
     let admins = known_admins(db, tid, &ids)?;
-    let key = match load_team_key(db, vault, tid, ver) {
-        Some(k) => k,
-        None => match fetch_key(db, vault, store, me, tid, ver, &admins).await? {
-            Some(k) => k,
-            None => return Ok(None),
-        },
+    let unseal_with = |key: [u8; 32]| {
+        team_unseal(|v| if v == ver { Some(key) } else { load_team_key(db, vault, tid, v) }, &blob, &path)
     };
-    let plain = team_unseal(|v| if v == ver { Some(key) } else { load_team_key(db, vault, tid, v) }, &blob, &path)?;
+    let mut opened = load_team_key(db, vault, tid, ver).and_then(|k| unseal_with(k).ok().map(|p| (k, p)));
+    if opened.is_none() {
+        for k in fetch_key(db, vault, store, me, tid, ver, &admins).await? {
+            if let Ok(p) = unseal_with(k) {
+                save_team_key(db, vault, tid, ver, &k)?;
+                opened = Some((k, p));
+                break;
+            }
+        }
+    }
+    let Some((key, plain)) = opened else {
+        // 有这个版本的密钥却解不开 manifest:不能当成「还没信封」
+        if load_team_key(db, vault, tid, ver).is_some() {
+            return Err(err("团队 manifest 解不开"));
+        }
+        return Ok(None);
+    };
     let m: TeamManifest = serde_json::from_slice(&plain).map_err(|e| err(format!("团队 manifest 损坏: {e}")))?;
     if m.tid != tid || m.ver != ver {
         return Err(err("团队 manifest 与对象不符"));
@@ -582,6 +618,102 @@ async fn admit_pending(
     Ok(())
 }
 
+// ---------------------------------------------------------------- 移除与轮换
+
+/// 移除成员:先平台撤权,再轮换团队密钥并强制压实(由随后的 `sync_team` 完成)。
+#[allow(clippy::too_many_arguments)]
+pub async fn remove_member(
+    db: &Db,
+    vault: &Vault,
+    store: &impl ObjectStore,
+    platform: &impl TeamPlatform,
+    me: &Me<'_>,
+    tid: &str,
+    uid: &str,
+    opts: &TeamOpts,
+) -> Result<()> {
+    let l = read_manifest(db, vault, store, platform, me, tid).await?.ok_or_else(|| err("读不到团队 manifest"))?;
+    if !l.m.members.iter().any(|m| m.uid == me.uid && m.role == Role::Admin) {
+        return Err(err("只有管理员能移除成员"));
+    }
+    let target = l.m.members.iter().find(|m| m.uid == uid).ok_or_else(|| err("该用户不在团队名册中"))?;
+    if target.role == Role::Admin && l.m.members.iter().filter(|m| m.role == Role::Admin).count() == 1 {
+        return Err(err("不能移除最后一个管理员"));
+    }
+    platform.remove_member(tid, uid).await?;
+    sync_team(db, vault, store, platform, me, tid, opts).await
+}
+
+/// 名册里有平台已撤权的成员时轮换:新密钥 + 新 kid,只为剩下的成员写信封,条件写新 manifest
+/// (`liveVersions` 追加新版本)。条件写冲突则重读:别人已轮换完就采用对方的结果。
+async fn rotate_if_needed(
+    db: &Db,
+    vault: &Vault,
+    store: &impl ObjectStore,
+    platform: &impl TeamPlatform,
+    me: &Me<'_>,
+    tid: &str,
+) -> Result<()> {
+    for _ in 0..3 {
+        let l = read_manifest(db, vault, store, platform, me, tid).await?.ok_or_else(|| err("读不到团队 manifest"))?;
+        let on_platform: Vec<String> = platform.members(tid).await?.into_iter().map(|m| m.uid).collect();
+        let remaining: Vec<Member> = l.m.members.iter().filter(|m| on_platform.contains(&m.uid)).cloned().collect();
+        if remaining.len() == l.m.members.len() {
+            return Ok(());
+        }
+        let ids = platform.identities(tid).await?;
+        let ver = l.m.ver + 1;
+        let key: [u8; 32] = rand::random();
+        let kid = hex(&rand::random::<[u8; 8]>());
+        for mem in &remaining {
+            let changed = || err(format!("成员 {} 的身份指纹已变化,核对前不能轮换团队密钥", mem.uid));
+            let pi = ids.iter().find(|i| i.uid == mem.uid && i.fp == mem.fp).ok_or_else(changed)?;
+            let pubk = trusted(db, tid, pi)?.ok_or_else(changed)?;
+            let path = envelope_path(tid, ver, &kid, &mem.uid);
+            let env = seal_envelope(&key, ver, &kid, &mem.uid, &pubk, &path, me.id, me.uid)?;
+            store
+                .put(&path, serde_json::to_vec(&env)?, PutCond::None)
+                .await
+                .map_err(|e| err(format!("写入团队信封失败: {e}")))?;
+        }
+        let mut m = l.m.clone();
+        m.ver = ver;
+        m.kid = kid;
+        m.members = remaining;
+        if !m.live_versions.contains(&ver) {
+            m.live_versions.push(ver);
+        }
+        m.updated_at = now();
+        sign_manifest(&mut m, me.id, me.uid)?;
+        match write_manifest(store, tid, &key, &m, l.etag).await {
+            Ok(()) => {
+                save_team_key(db, vault, tid, ver, &key)?;
+                return Ok(());
+            }
+            Err(WriteErr::Conflict) => continue,
+            Err(WriteErr::Fatal(e)) => return Err(e),
+        }
+    }
+    Err(err("团队轮换并发冲突重试仍失败"))
+}
+
+/// 被移出团队后的本机清理(配合性,不是安全保证)
+fn purge_team(db: &Db, tid: &str) -> Result<()> {
+    db.purge_space(&space_id(tid))?;
+    for key in db.kv_keys_with_prefix(&format!("{KV_TEAM_KEY_PREFIX}{tid}_"))? {
+        db.kv_delete(&key)?;
+    }
+    for key in [admins_kv(tid), pushed_kv(tid), snap_seen_kv(tid), fp_alerts_kv(tid)] {
+        db.kv_delete(&key)?;
+    }
+    db.pins_clear(tid)?;
+    if let Some(mut t) = db.get_team(tid)? {
+        t.status = "removed".into();
+        db.upsert_team(&t)?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- 同步
 
 /// 一个团队空间的一次完整推拉
@@ -617,8 +749,15 @@ pub async fn sync_team(
     })?;
     if mine.role == Role::Admin {
         admit_pending(db, vault, store, platform, me, tid, &l).await?;
+        rotate_if_needed(db, vault, store, platform, me, tid).await?;
     }
     let l = read_manifest(db, vault, store, platform, me, tid).await?.ok_or_else(|| err("读不到团队 manifest"))?;
+    if let Some(mut t) = db.get_team(tid)? {
+        if t.ver != l.m.ver {
+            t.ver = l.m.ver; // 刚轮换过
+            db.upsert_team(&t)?;
+        }
+    }
 
     let space = space_id(tid);
     let device = db.device_id();
@@ -721,7 +860,20 @@ pub async fn sync_team(
 
     // ---- 压实:只有管理员(只有它能删别人前缀下的对象)----
     if mine.role == Role::Admin {
-        compact(db, vault, store, me, tid, &key, ver, &device, seen_objects, opts.compact_max_age_secs, false).await?;
+        // 轮换后还有旧版本在用:强制压实,用新密钥重写全部状态、删掉旧对象,再收口 liveVersions
+        let rotating = l.m.live_versions.iter().any(|v| *v != ver);
+        compact(db, vault, store, me, tid, &key, ver, &device, seen_objects, opts.compact_max_age_secs, rotating).await?;
+        if rotating {
+            update_manifest(db, vault, store, platform, me, tid, |m| {
+                if m.ver != ver || m.live_versions == [ver] {
+                    return false;
+                }
+                m.live_versions = vec![ver];
+                true
+            })
+            .await?;
+            platform.rotation_complete(tid, ver).await?;
+        }
     }
     Ok(())
 }
@@ -860,9 +1012,16 @@ where
     Fut: std::future::Future<Output = Result<S>>,
 {
     let mut errors = Vec::new();
+    for local in db.list_teams().unwrap_or_default() {
+        if local.status != "removed" && !listed.iter().any(|t| t.tid == local.tid) {
+            if let Err(e) = purge_team(db, &local.tid) {
+                errors.push((local.tid.clone(), e.to_string()));
+            }
+        }
+    }
     for t in listed {
         let r: Result<()> = async {
-            if db.get_team(&t.tid)?.is_none() {
+            if db.get_team(&t.tid)?.map_or(true, |l| l.status == "removed") {
                 db.upsert_team(&TeamRow {
                     tid: t.tid.clone(),
                     name: t.name.clone(),
@@ -903,6 +1062,8 @@ mod tests {
         identities: HashMap<String, PlatformIdentity>,
         /// 模拟平台在 join 时谎报团队
         join_tid_override: Option<String>,
+        /// rotation/complete 调用记录
+        completed: Vec<(String, u32)>,
     }
 
     #[derive(Clone)]
@@ -951,6 +1112,14 @@ mod tests {
             let st = self.st.lock().unwrap();
             let uids: Vec<String> = st.members.get(tid).map(|v| v.iter().map(|m| m.uid.clone()).collect()).unwrap_or_default();
             Ok(uids.iter().filter_map(|u| st.identities.get(u).cloned()).collect())
+        }
+        async fn remove_member(&self, tid: &str, uid: &str) -> Result<()> {
+            self.st.lock().unwrap().members.get_mut(tid).unwrap().retain(|m| m.uid != uid);
+            Ok(())
+        }
+        async fn rotation_complete(&self, tid: &str, ver: u32) -> Result<()> {
+            self.st.lock().unwrap().completed.push((tid.into(), ver));
+            Ok(())
         }
         async fn activate(&self, tid: &str, uid: &str, _ver: u32) -> Result<()> {
             let mut st = self.st.lock().unwrap();
@@ -1482,5 +1651,167 @@ mod tests {
         assert!(!String::from_utf8_lossy(&blob).contains("abcdef0123"));
         let wrong = chacha20poly1305::XChaCha20Poly1305::new(&[8u8; 32].into());
         assert!(sync_anchors(&db2, &personal, "users/a", &wrong).await.is_err());
+    }
+
+    // ---- #101 移除与轮换 ----
+
+    /// 管理员 A 邀请一位新成员并完成封装
+    async fn add(a: &User, store: &MemStore, st: &Arc<Mutex<State>>, tid: &str, name: &str, n: u8, role: Role) -> User {
+        let u = user(st, name, n);
+        let link = invite(a, store, tid, role).await;
+        join_team(&u.db, &u.plat, &u.me(), &link).await.unwrap();
+        a.sync(store, tid).await.unwrap();
+        u.sync(store, tid).await.unwrap();
+        u
+    }
+
+    async fn remove(a: &User, store: &MemStore, tid: &str, uid: &str) -> Result<()> {
+        remove_member(&a.db, &a.vault, store, &a.plat, &a.me(), tid, uid, &TeamOpts::default()).await
+    }
+
+    async fn manifest_of(a: &User, store: &MemStore, tid: &str) -> TeamManifest {
+        read_manifest(&a.db, &a.vault, store, &a.plat, &a.me(), tid).await.unwrap().unwrap().m
+    }
+
+    #[tokio::test]
+    async fn 移除成员_轮换密钥并强制压实() {
+        let store = MemStore::default();
+        let st = platform();
+        let (a, b, tid) = pair(&store, &st, "rot", Role::Member).await;
+        let c = add(&a, &store, &st, &tid, "rot-c", 3, Role::Member).await;
+        a.db.move_entity("snippet", &a.snip("old"), &space_id(&tid)).unwrap();
+        a.sync(&store, &tid).await.unwrap();
+        c.sync(&store, &tid).await.unwrap();
+        assert_eq!(c.team_cmds(&tid), vec!["old"]);
+
+        remove(&a, &store, &tid, &c.uid).await.unwrap();
+        let m = manifest_of(&a, &store, &tid).await;
+        assert_eq!(m.ver, 2);
+        assert_eq!(m.live_versions, vec![2], "强制压实后只剩新版本");
+        assert!(!m.members.iter().any(|x| x.uid == c.uid));
+        assert_eq!(a.db.get_team(&tid).unwrap().unwrap().ver, 2);
+        assert_eq!(st.lock().unwrap().completed, vec![(tid.clone(), 2)]);
+        // 旧 oplog 全部收口进新密钥快照
+        assert!(store.list(&oplog_prefix(&tid)).await.unwrap().is_empty());
+        let snaps = store.list(&snapshot_prefix(&tid)).await.unwrap();
+        assert_eq!(snaps.len(), 1);
+        let (blob, _) = store.get(&snaps[0].key).await.unwrap().unwrap();
+        assert_eq!(team_version(&blob), Some(2));
+        // 新版本信封只发给剩下的成员
+        let envs: Vec<String> = store.list(&keyring_prefix(&tid)).await.unwrap().into_iter().map(|o| o.key).collect();
+        assert!(envs.iter().any(|k| k.contains(&format!("/2-{}/{}.bin", m.kid, b.uid))));
+        assert!(!envs.iter().any(|k| k.contains("/2-") && k.ends_with(&format!("/{}.bin", c.uid))));
+
+        a.db.move_entity("snippet", &a.snip("new"), &space_id(&tid)).unwrap();
+        a.sync(&store, &tid).await.unwrap();
+        b.sync(&store, &tid).await.unwrap();
+        assert_eq!(b.team_cmds(&tid), vec!["new", "old"]);
+        let _ = c.sync(&store, &tid).await;
+        assert_eq!(c.team_cmds(&tid), vec!["old"], "被移除者拿不到新数据");
+        // 新成员只凭新版本信封就能从快照引导
+        let d = add(&a, &store, &st, &tid, "rot-d", 4, Role::Member).await;
+        assert_eq!(d.team_cmds(&tid), vec!["new", "old"]);
+    }
+
+    #[tokio::test]
+    async fn 被移除者用旧密钥写入_其他成员不收() {
+        let store = MemStore::default();
+        let st = platform();
+        let (a, b, tid) = pair(&store, &st, "stale", Role::Member).await;
+        let c = add(&a, &store, &st, &tid, "stale-c", 3, Role::Member).await;
+        c.db.move_entity("snippet", &c.snip("evil"), &space_id(&tid)).unwrap();
+        remove(&a, &store, &tid, &c.uid).await.unwrap();
+        // STS 残余窗口里 C 仍能写自己的前缀:用旧密钥写进去
+        let old = load_team_key(&c.db, &c.vault, &tid, 1).unwrap();
+        let device = c.db.device_id();
+        for row in c.db.oplog_after_in(&space_id(&tid), 0).unwrap() {
+            let wire = to_wire(&c.vault, &device, &row).unwrap();
+            let path = oplog_path(&tid, &c.uid, &device, row.seq);
+            store.put(&path, team_seal(&old, 1, &serde_json::to_vec(&wire).unwrap(), &path).unwrap(), PutCond::None).await.unwrap();
+        }
+        b.sync(&store, &tid).await.unwrap();
+        a.sync(&store, &tid).await.unwrap();
+        assert!(b.team_cmds(&tid).is_empty(), "名册外前缀一律跳过");
+        assert!(a.team_cmds(&tid).is_empty());
+    }
+
+    #[tokio::test]
+    async fn 被移出团队_本机清理团队数据() {
+        let store = MemStore::default();
+        let st = platform();
+        let (a, b, tid) = pair(&store, &st, "purge", Role::Member).await;
+        a.db.move_entity("snippet", &a.snip("uptime"), &space_id(&tid)).unwrap();
+        a.sync(&store, &tid).await.unwrap();
+        b.sync(&store, &tid).await.unwrap();
+        b.snip("mine");
+        remove(&a, &store, &tid, &b.uid).await.unwrap();
+        // 平台的团队列表里已没有它
+        let errs = sync_teams(&b.db, &b.vault, &b.plat, &b.me(), &[], |_| async { Ok(&store) }, &TeamOpts::default()).await;
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(b.db.get_team(&tid).unwrap().unwrap().status, "removed");
+        assert!(b.team_cmds(&tid).is_empty());
+        assert!(load_team_key(&b.db, &b.vault, &tid, 1).is_none(), "团队密钥删掉");
+        assert_eq!(b.db.list_snippets().unwrap().len(), 1, "个人数据不动");
+        // 已清理的团队不再重复清理、也不再同步
+        let errs = sync_teams(&b.db, &b.vault, &b.plat, &b.me(), &[], |_| async { Ok(&store) }, &TeamOpts::default()).await;
+        assert!(errs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn 并发轮换的输家信封_不影响成员取到正确密钥() {
+        let store = MemStore::default();
+        let st = platform();
+        let (a, b, tid) = pair(&store, &st, "race", Role::Member).await;
+        let d = add(&a, &store, &st, &tid, "race-d", 4, Role::Admin).await;
+        let c = add(&a, &store, &st, &tid, "race-c", 3, Role::Member).await;
+        b.sync(&store, &tid).await.unwrap();
+        // 另一位管理员 D 也在轮换到 ver 2,写了信封但 manifest 条件写输了:留下孤儿信封
+        let loser: [u8; 32] = rand::random();
+        let path = envelope_path(&tid, 2, "0000000000000000", &b.uid);
+        let env = seal_envelope(&loser, 2, "0000000000000000", &b.uid, &b.id.public(), &path, &d.id, &d.uid).unwrap();
+        store.put(&path, serde_json::to_vec(&env).unwrap(), PutCond::None).await.unwrap();
+        remove(&a, &store, &tid, &c.uid).await.unwrap();
+        a.db.move_entity("snippet", &a.snip("after"), &space_id(&tid)).unwrap();
+        a.sync(&store, &tid).await.unwrap();
+        b.sync(&store, &tid).await.unwrap();
+        assert_eq!(b.team_cmds(&tid), vec!["after"]);
+        // D 同步时看到别人已轮换完:不再自己轮换,采用对方的版本
+        d.sync(&store, &tid).await.unwrap();
+        let m = manifest_of(&a, &store, &tid).await;
+        assert_eq!((m.ver, d.db.get_team(&tid).unwrap().unwrap().ver), (2, 2));
+        assert_eq!(d.team_cmds(&tid), vec!["after"]);
+    }
+
+    #[tokio::test]
+    async fn 只有管理员能移除_且不能移除最后一个管理员() {
+        let store = MemStore::default();
+        let st = platform();
+        let (a, b, tid) = pair(&store, &st, "perm", Role::Member).await;
+        let c = add(&a, &store, &st, &tid, "perm-c", 3, Role::Member).await;
+        let e = remove(&b, &store, &tid, &c.uid).await.unwrap_err();
+        assert!(e.to_string().contains("只有管理员"), "{e}");
+        assert!(st.lock().unwrap().members[&tid].iter().any(|m| m.uid == c.uid), "被拒的移除不能调平台");
+        let e = remove(&a, &store, &tid, &a.uid).await.unwrap_err();
+        assert!(e.to_string().contains("最后一个管理员"), "{e}");
+        let e = remove(&a, &store, &tid, "nobody").await.unwrap_err();
+        assert!(e.to_string().contains("不在"), "{e}");
+        assert_eq!(manifest_of(&a, &store, &tid).await.ver, 1, "失败的移除不轮换");
+    }
+
+    #[tokio::test]
+    async fn 成员指纹变化_告警且不给新指纹封装() {
+        let store = MemStore::default();
+        let st = platform();
+        let (a, b, tid) = pair(&store, &st, "fpchg", Role::Member).await;
+        let c = add(&a, &store, &st, &tid, "fpchg-c", 3, Role::Member).await;
+        // 平台上 B 的身份公钥被换掉(平台作恶,或 B 重置了身份)
+        let evil = Identity::from_seed(&[77; 32]);
+        st.lock().unwrap().identities.insert(b.uid.clone(), PlatformIdentity::of(&b.uid, &evil));
+        a.sync(&store, &tid).await.unwrap();
+        assert_eq!(fp_alerts(&a.db, &tid).unwrap(), vec![b.uid.clone()]);
+        // 轮换时不会把新密钥封装给换过的公钥
+        let e = remove(&a, &store, &tid, &c.uid).await.unwrap_err();
+        assert!(e.to_string().contains("指纹"), "{e}");
+        assert_eq!(manifest_of(&a, &store, &tid).await.ver, 1);
     }
 }

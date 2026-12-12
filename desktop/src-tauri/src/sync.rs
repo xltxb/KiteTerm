@@ -876,6 +876,14 @@ pub async fn team_invite(db: &Db, vault: &Vault, tid: &str, role: &str) -> Resul
     crate::team_sync::create_invite(db, vault, &store, &platform, &me, tid, role).await
 }
 
+pub async fn team_remove_member(db: &Db, vault: &Vault, tid: &str, uid: &str) -> Result<()> {
+    let (me_uid, id) = team_me(db, vault)?;
+    let platform = crate::team_platform::HttpPlatform::new(db, vault);
+    let store = team_store(&platform, tid).await?;
+    let me = crate::team_sync::Me { uid: &me_uid, id: &id };
+    crate::team_sync::remove_member(db, vault, &store, &platform, &me, tid, uid, &Default::default()).await
+}
+
 pub async fn team_join(db: &Db, vault: &Vault, link: &str) -> Result<crate::db::TeamRow> {
     let (uid, id) = team_me(db, vault)?;
     let platform = crate::team_platform::HttpPlatform::new(db, vault);

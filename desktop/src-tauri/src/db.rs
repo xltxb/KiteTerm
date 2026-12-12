@@ -342,6 +342,11 @@ impl Db {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    pub fn kv_delete(&self, key: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute("DELETE FROM kv WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
     pub fn kv_set(&self, key: &str, value: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -1323,6 +1328,11 @@ impl Db {
             .optional()?)
     }
 
+    pub fn pins_clear(&self, tid: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute("DELETE FROM team_pins WHERE tid = ?1", [tid])?;
+        Ok(())
+    }
+
     pub fn pin_set(&self, tid: &str, uid: &str, fp: &str, verified: bool) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -1370,6 +1380,26 @@ impl Db {
             Some(_) => Ok(()),
             None => Err(crate::error::AppError("不是该团队成员".into())),
         }
+    }
+
+    /// 被移出团队后的本地清理:删除该空间全部实体、分组、oplog、游标与版本,
+    /// 清理个人数据对它们的引用(经团队主机的转发删除,证书解绑,主机不再引用团队密钥)。
+    /// 只是配合性清理 —— 改过的客户端可以不执行(设计文档「威胁模型」第 1 条)。
+    pub fn purge_space(&self, space: &str) -> Result<()> {
+        if !space.starts_with("team:") || space.len() <= "team:".len() {
+            return Err(crate::error::AppError(format!("只能清空团队空间: {space}")));
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM forwards WHERE via_host_id IN (SELECT id FROM hosts WHERE space = ?1)", [space])?;
+        tx.execute("UPDATE certs SET host_id = '' WHERE host_id IN (SELECT id FROM hosts WHERE space = ?1)", [space])?;
+        tx.execute("DELETE FROM known_hosts WHERE host_id IN (SELECT id FROM hosts WHERE space = ?1)", [space])?;
+        tx.execute("UPDATE hosts SET key_id = NULL WHERE key_id IN (SELECT id FROM keys WHERE space = ?1)", [space])?;
+        for table in ["hosts", "keys", "snippets", "groups", "oplog", "sync_cursors", "sync_versions"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE space = ?1"), [space])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// 远端条目落地后标记所属空间(`*_raw` 新插入的行默认是个人)
@@ -2151,6 +2181,45 @@ mod team_space_tests {
         assert_eq!(moved.group_id, g[0].id);
         assert!(db.list_forwards().unwrap().iter().any(|x| x.id == f.id && x.via_host_id == new), "个人转发跟到新 id");
         assert!(db.get_host(&h.id).is_err());
+    }
+
+    #[test]
+    fn 清空团队空间_个人引用随之清理() {
+        let db = db("purge");
+        team(&db, "member");
+        let th = db
+            .save_host(HostInput {
+                id: None, name: "team-web".into(), addr: Some("10.0.0.2".into()), port: None,
+                user: None, group_id: None, tags: None, key_id: None,
+            })
+            .unwrap();
+        let th = db.move_entity("host", &th.id, T).unwrap();
+        let ts = db.move_entity("snippet", &snip(&db, "uptime"), T).unwrap();
+        let ps = snip(&db, "df -h");
+        let ph = db
+            .save_host(HostInput {
+                id: None, name: "mine".into(), addr: Some("10.0.0.3".into()), port: None,
+                user: None, group_id: None, tags: None, key_id: None,
+            })
+            .unwrap();
+        let via_team = db
+            .insert_forward(&ForwardInput { kind: "L".into(), local_port: 8081, target: "x:80".into(), via_host_id: th.clone() })
+            .unwrap();
+        let via_mine = db
+            .insert_forward(&ForwardInput { kind: "L".into(), local_port: 8082, target: "x:80".into(), via_host_id: ph.id.clone() })
+            .unwrap();
+        db.purge_space(T).unwrap();
+        assert!(db.get_host(&th).is_err());
+        let snips: Vec<String> = db.list_snippets().unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(snips, vec![ps.clone()], "只删团队的,个人的不动");
+        assert!(!snips.contains(&ts));
+        assert!(db.list_groups_in(T).unwrap().is_empty());
+        let fw: Vec<String> = db.list_forwards().unwrap().into_iter().map(|f| f.id).collect();
+        assert!(!fw.contains(&via_team.id), "经团队主机的个人转发随之删除");
+        assert!(fw.contains(&via_mine.id));
+        assert!(db.oplog_after_in(T, 0).unwrap().is_empty(), "团队 oplog 清掉");
+        assert!(!db.oplog_after_in(PERSONAL, 0).unwrap().is_empty(), "个人 oplog 不动");
+        assert!(db.purge_space(PERSONAL).is_err(), "不能清空个人空间");
     }
 
     #[test]

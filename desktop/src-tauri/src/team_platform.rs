@@ -139,6 +139,21 @@ impl TeamPlatform for HttpPlatform<'_> {
         )?)
     }
 
+    async fn remove_member(&self, tid: &str, uid: &str) -> Result<()> {
+        self.call(Method::DELETE, &format!("/api/teams/{}/members/{}", seg(tid)?, seg(uid)?), None).await?;
+        Ok(())
+    }
+
+    async fn rotation_complete(&self, tid: &str, ver: u32) -> Result<()> {
+        self.call(
+            Method::POST,
+            &format!("/api/teams/{}/rotation/complete", seg(tid)?),
+            Some(serde_json::json!({ "keyVersion": ver })),
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn activate(&self, tid: &str, uid: &str, ver: u32) -> Result<()> {
         self.call(
             Method::POST,
@@ -259,6 +274,8 @@ mod tests {
             ("POST", "/api/teams/t1/members/u2/activate") => (200, "{}".into()),
             ("PUT", "/api/me/identity") => (200, r#"{"fp":"ab"}"#.into()),
             ("GET", "/api/teams") => (200, r#"[{"tid":"t1","name":"运维","role":"admin","status":"active","keyVersion":1}]"#.into()),
+            ("DELETE", "/api/teams/t1/members/u2") => (204, String::new()),
+            ("POST", "/api/teams/t1/rotation/complete") => (200, "{}".into()),
             _ => (404, r#"{"error":{"code":"NOT_FOUND","message":"x"}}"#.into()),
         }))
         .await;
@@ -274,6 +291,8 @@ mod tests {
         p.activate("t1", "u2", 3).await.unwrap();
         p.publish_identity(&ids[0]).await.unwrap();
         assert_eq!(p.list_teams().await.unwrap()[0].role, "admin");
+        p.remove_member("t1", "u2").await.unwrap();
+        p.rotation_complete("t1", 4).await.unwrap();
 
         let log = log.lock().unwrap();
         assert!(log.iter().all(|r| r.auth == "Bearer tok-123"), "{log:?}");
@@ -283,6 +302,8 @@ mod tests {
         assert_eq!(body("/api/teams/join"), serde_json::json!({"code":"c9","proof":"pp"}));
         assert_eq!(body("/api/teams/t1/members/u2/activate")["keyVersion"], 3);
         assert_eq!(body("/api/me/identity")["selfSig"], "S");
+        assert!(log.iter().any(|r| r.method == "DELETE" && r.path == "/api/teams/t1/members/u2"));
+        assert_eq!(body("/api/teams/t1/rotation/complete")["keyVersion"], 4);
     }
 
     #[tokio::test]
