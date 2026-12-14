@@ -133,6 +133,8 @@ export function createTauriIpc(): KiteIpc {
     accountTotpEnable: (code) => invoke("account_totp_enable", { code }),
     accountTotpDisable: (code) => invoke("account_totp_disable", { code }),
     accountRefresh: () => invoke("account_refresh"),
+    devicesList: () => invoke("devices_list"),
+    devicesRevoke: (deviceId) => invoke("devices_revoke", { deviceId }),
     featuresGet: () => invoke("features_get"),
     featuresRefresh: () => invoke("features_refresh"),
 

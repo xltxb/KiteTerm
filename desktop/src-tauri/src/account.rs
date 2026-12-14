@@ -165,6 +165,51 @@ pub(crate) async fn api_error(resp: reqwest::Response) -> AppError {
     AppError(format!("{code}{}{msg}(HTTP {status})", if code.is_empty() { "" } else { ": " }))
 }
 
+/// 平台说「此设备已被吊销」时的错误码 (#112)
+pub const DEVICE_REVOKED: &str = "DEVICE_REVOKED";
+
+/// 鉴权请求收到 401 时统一处理:平台标明设备被吊销 → 清空本地数据;
+/// 其余 401(令牌过期、被挤下线)只要求重新登录,绝不动用户数据。
+pub(crate) async fn unauthorized(db: &Db, resp: reqwest::Response) -> AppError {
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    if body["error"]["code"].as_str() == Some(DEVICE_REVOKED) {
+        if let Err(e) = wipe_local(db) {
+            eprintln!("[devices] 清空本地数据未完成: {e}");
+        }
+        return AppError(format!("{DEVICE_REVOKED}: 此设备已在其他设备上被吊销,本地数据已清除"));
+    }
+    AppError("LOGIN_REQUIRED: 登录已失效(可能在其它设备登录或被管理员下线),请重新登录".into())
+}
+
+/// 清空本地数据:库里所有表的行(主机、密钥、片段、证书、团队、主密钥、令牌……)和录制文件,
+/// 并换一个新的设备 id。设备密钥留在钥匙串里 —— 它加密的东西已经全没了。尽力而为。
+pub fn wipe_local(db: &Db) -> Result<()> {
+    {
+        let conn = db.conn.lock().unwrap();
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")?
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        for t in tables {
+            conn.execute(&format!("DELETE FROM \"{}\"", t.replace('"', "\"\"")), [])?;
+        }
+    }
+    db.kv_set("device_id", &uuid::Uuid::new_v4().to_string())?;
+    // 默认分组是首次建库时种下的,清空后立即补回,界面重载后不必等重启
+    db.seed_groups()?;
+    let rec = db.data_dir.join("recordings");
+    if rec.exists() {
+        std::fs::remove_dir_all(rec)?;
+    }
+    Ok(())
+}
+
+/// 登录 / 注册时上报本设备,平台据此记录「令牌 ↔ 设备」,供远程吊销 (#112)
+fn device_fields(db: &Db) -> (String, String, String) {
+    let (name, kind) = crate::sync::device_label(db);
+    (db.device_id(), name, kind)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegisterPolicy {
@@ -216,13 +261,28 @@ pub async fn register(
     password: &str,
     invite_code: Option<&str>,
 ) -> Result<AccountInfo> {
-    let url = format!("{}/api/register", platform_url());
+    register_at(db, vault, &platform_url(), email, password, invite_code).await
+}
+
+pub(crate) async fn register_at(
+    db: &Db,
+    vault: &Vault,
+    base: &str,
+    email: &str,
+    password: &str,
+    invite_code: Option<&str>,
+) -> Result<AccountInfo> {
+    let url = format!("{base}/api/register");
+    let (device_id, device_name, device_kind) = device_fields(db);
     let resp = client()
         .post(&url)
         .json(&json!({
             "email": email,
             "password": password,
             "invite_code": invite_code.unwrap_or_default(),
+            "deviceId": device_id,
+            "deviceName": device_name,
+            "deviceKind": device_kind,
         }))
         .send()
         .await
@@ -246,10 +306,25 @@ pub async fn login(
     password: &str,
     totp: Option<&str>,
 ) -> Result<AccountInfo> {
-    let url = format!("{}/api/login", platform_url());
+    login_at(db, vault, &platform_url(), email, password, totp).await
+}
+
+pub(crate) async fn login_at(
+    db: &Db,
+    vault: &Vault,
+    base: &str,
+    email: &str,
+    password: &str,
+    totp: Option<&str>,
+) -> Result<AccountInfo> {
+    let url = format!("{base}/api/login");
+    let (device_id, device_name, device_kind) = device_fields(db);
     let resp = client()
         .post(&url)
-        .json(&json!({ "email": email, "password": password, "totp": totp.unwrap_or_default() }))
+        .json(&json!({
+            "email": email, "password": password, "totp": totp.unwrap_or_default(),
+            "deviceId": device_id, "deviceName": device_name, "deviceKind": device_kind,
+        }))
         .send()
         .await
         .map_err(|e| AppError(format!("无法连接管理平台: {e}")))?;
@@ -286,7 +361,7 @@ async fn authed_post(db: &Db, vault: &Vault, path: &str, body: serde_json::Value
         .await
         .map_err(|e| AppError(format!("无法连接管理平台: {e}")))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(AppError("LOGIN_REQUIRED: 登录已失效,请重新登录".into()));
+        return Err(unauthorized(db, resp).await);
     }
     if !resp.status().is_success() {
         return Err(api_error(resp).await);
@@ -329,19 +404,22 @@ pub async fn totp_disable(db: &Db, vault: &Vault, code: &str) -> Result<AccountI
 
 /// GET /api/me 刷新账户状态缓存;令牌失效则清掉本地登录态
 pub async fn refresh(db: &Db, vault: &Vault) -> Result<AccountInfo> {
+    refresh_at(db, vault, &platform_url()).await
+}
+
+pub(crate) async fn refresh_at(db: &Db, vault: &Vault, base: &str) -> Result<AccountInfo> {
     let t = token(db, vault)?;
     let resp = client()
-        .get(format!("{}/api/me", platform_url()))
+        .get(format!("{base}/api/me"))
         .bearer_auth(t)
         .send()
         .await
         .map_err(|e| AppError(format!("无法连接管理平台: {e}")))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        let err = unauthorized(db, resp).await;
         let conn = db.conn.lock().unwrap();
         conn.execute("DELETE FROM kv WHERE key IN (?1, ?2)", [KV_TOKEN, KV_ACCOUNT])?;
-        return Err(AppError(
-            "LOGIN_REQUIRED: 登录已失效(可能在其它设备登录或被管理员下线),请重新登录".into(),
-        ));
+        return Err(err);
     }
     if !resp.status().is_success() {
         return Err(api_error(resp).await);
@@ -362,8 +440,12 @@ pub async fn refresh(db: &Db, vault: &Vault) -> Result<AccountInfo> {
 
 /// 向平台索取同步凭据(登录 + 平台放开同步时才会成功)
 pub async fn sync_credentials(db: &Db, vault: &Vault) -> Result<PlatformCreds> {
+    sync_credentials_at(db, vault, &platform_url()).await
+}
+
+pub(crate) async fn sync_credentials_at(db: &Db, vault: &Vault, base: &str) -> Result<PlatformCreds> {
     let t = token(db, vault)?;
-    let url = format!("{}/api/sync/credentials", platform_url());
+    let url = format!("{base}/api/sync/credentials");
     let resp = client()
         .get(&url)
         .bearer_auth(t)
@@ -371,7 +453,7 @@ pub async fn sync_credentials(db: &Db, vault: &Vault) -> Result<PlatformCreds> {
         .await
         .map_err(|e| AppError(format!("无法连接管理平台: {e}")))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(AppError("LOGIN_REQUIRED: 登录已失效,请重新登录".into()));
+        return Err(unauthorized(db, resp).await);
     }
     if !resp.status().is_success() {
         return Err(api_error(resp).await);

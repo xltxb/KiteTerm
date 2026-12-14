@@ -306,7 +306,7 @@ impl Db {
         Ok(())
     }
 
-    fn seed_groups(&self) -> Result<()> {
+    pub(crate) fn seed_groups(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM groups", [], |r| r.get(0))?;
         if n == 0 {

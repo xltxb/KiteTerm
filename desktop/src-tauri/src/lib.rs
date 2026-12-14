@@ -34,6 +34,7 @@ pub mod team_crypto;
 pub mod identity;
 pub mod team_sync;
 pub mod team_platform;
+pub mod devices;
 pub mod vault;
 
 use std::sync::Arc;
@@ -211,6 +212,8 @@ pub fn run() {
             commands::account_totp_enable,
             commands::account_totp_disable,
             commands::account_refresh,
+            commands::devices_list,
+            commands::devices_revoke,
             commands::ai_get_settings,
             commands::ai_save_provider,
             commands::ai_delete_provider,

@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import { ipc } from "@/ipc";
 import { useDataStore } from "@/stores/data";
+import { showError } from "@/lib/dialog";
+import { deviceErrorKind } from "@/lib/devices";
 import type { AccountInfo, SyncConfig, SyncStatus, TotpSetup } from "@/types";
 
 interface SyncState {
@@ -66,7 +68,9 @@ export const useSyncStore = create<SyncState>((set, get) => ({
     try {
       set({ account: await ipc.accountRefresh() });
     } catch (e) {
-      if (String(e).includes("LOGIN_REQUIRED")) set({ account: null });
+      const kind = deviceErrorKind(e);
+      if (kind === "login") set({ account: null });
+      if (kind === "revoked") await onDeviceRevoked(String(e));
     }
   },
   verifyEmail: async (code) => set({ account: await ipc.accountVerifyEmail(code) }),
@@ -117,3 +121,13 @@ export const useSyncStore = create<SyncState>((set, get) => ({
     await ipc.saveSyncConfig(next);
   },
 }));
+
+/** 本机已在其他设备上被吊销:后端已清空本地数据,告知后整页重载,让各个 store 从空库重新读 */
+let revokedShown = false;
+export async function onDeviceRevoked(msg: string) {
+  // 账户核对和设备列表可能同时撞上吊销,只提示、重载一次
+  if (revokedShown) return;
+  revokedShown = true;
+  await showError(msg.replace(/^DEVICE_REVOKED:\s*/, ""));
+  window.location.reload();
+}
