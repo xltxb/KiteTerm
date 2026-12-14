@@ -50,11 +50,10 @@ hr { border: none; border-top: 1px solid var(--border-subtle); margin: var(--spa
 
 /* ---- Small ergonomic helpers (optional) ---- */
 .vela-eyebrow {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: var(--text-xs);
   font-weight: var(--weight-medium);
-  letter-spacing: var(--tracking-caps);
-  text-transform: uppercase;
+  letter-spacing: var(--tracking-normal);
   color: var(--accent-text);
 }
 
