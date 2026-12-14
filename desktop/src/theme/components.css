@@ -66,7 +66,7 @@
   font-family: var(--font-display);
   font-size: 26px;
   font-weight: 700;
-  letter-spacing: 0.08em;
+  letter-spacing: var(--tracking-tight);
   color: var(--text-strong);
 }
 .screen-title .count { font-size: 18px; font-weight: 600; color: var(--accent-text); }

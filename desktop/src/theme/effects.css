@@ -1,37 +1,37 @@
 /* ============================================================
-   Blueprint HUD — Effects: radii, grid, shadows, blur, glow
-   Light is a blueprint/sun-print (near-square corners, faint
-   cyan-ink grid, paper-thin shadows). Dark is the cockpit HUD
-   main state: borders + cyan glow instead of drop shadows.
+   Graphite — Effects: radii, grid, shadows, blur, focus halo
+   石墨精修:柔和圆角,不铺网格底纹,浅色用真实投影,深色以细描边
+   + 深投影分层;不再使用发光,强调态改为焦点光环。
    ============================================================ */
 
 :root {
-  /* ---- Corner radii(蓝图:近乎直角,pill 与圆点例外) ---- */
-  --radius-xs:   1px;
-  --radius-sm:   2px;
-  --radius-md:   2px;
-  --radius-lg:   3px;
-  --radius-xl:   4px;
-  --radius-2xl:  6px;
+  /* ---- Corner radii ---- */
+  --radius-xs:   3px;
+  --radius-sm:   4px;
+  --radius-md:   6px;
+  --radius-lg:   8px;
+  --radius-xl:   10px;
+  --radius-2xl:  14px;
   --radius-full: 999px;
 
-  /* ---- 图纸网格 ---- */
+  /* ---- 网格底纹(已停用,保留变量以免引用处失效) ---- */
   --grid-size: 22px;
-  --grid-line: rgba(6, 90, 110, 0.05);
+  --grid-line: transparent;
 
   /* ---- Borders ---- */
   --border-width: 1px;
   --border-width-strong: 1.5px;
 
-  /* ---- Shadows(晒图纸张感,浅色档极轻) ---- */
-  --shadow-xs: 0 1px 1px rgba(6, 45, 56, 0.05);
-  --shadow-sm: 0 1px 2px rgba(6, 45, 56, 0.07);
-  --shadow-md: 0 2px 6px rgba(6, 45, 56, 0.09);
-  --shadow-lg: 0 6px 16px rgba(6, 45, 56, 0.12);
-  --shadow-xl: 0 12px 32px rgba(6, 45, 56, 0.16);
+  /* ---- Shadows ---- */
+  --shadow-xs: 0 1px 1px rgba(17, 19, 22, 0.04);
+  --shadow-sm: 0 1px 2px rgba(17, 19, 22, 0.06);
+  --shadow-md: 0 2px 8px rgba(17, 19, 22, 0.08);
+  --shadow-lg: 0 8px 24px rgba(17, 19, 22, 0.10);
+  --shadow-xl: 0 16px 40px rgba(17, 19, 22, 0.14);
 
-  --glow-sm: 0 0 0 1px rgba(8, 145, 178, 0.35);
-  --glow-md: 0 0 0 1px rgba(8, 145, 178, 0.55);
+  /* 名字沿用,语义已是焦点光环 */
+  --glow-sm: 0 0 0 3px var(--focus-ring);
+  --glow-md: 0 0 0 4px var(--focus-ring);
 
   /* ---- Backdrop blur ---- */
   --blur-sm: 6px;
@@ -40,14 +40,9 @@
 }
 
 [data-theme="dark"] {
-  --grid-line: rgba(34, 211, 238, 0.055);
-
   --shadow-xs: none;
-  --shadow-sm: 0 0 0 1px rgba(34, 211, 238, 0.10);
-  --shadow-md: 0 0 0 1px rgba(34, 211, 238, 0.14);
-  --shadow-lg: 0 0 0 1px rgba(34, 211, 238, 0.18), 0 8px 24px rgba(0, 0, 0, 0.5);
-  --shadow-xl: 0 0 0 1px rgba(34, 211, 238, 0.22), 0 16px 40px rgba(0, 0, 0, 0.6);
-
-  --glow-sm: 0 0 0 1px rgba(34, 211, 238, 0.45), 0 0 12px rgba(34, 211, 238, 0.18);
-  --glow-md: 0 0 0 1px rgba(34, 211, 238, 0.70), 0 0 20px rgba(34, 211, 238, 0.28);
+  --shadow-sm: 0 0 0 1px rgba(255, 255, 255, 0.05);
+  --shadow-md: 0 0 0 1px rgba(255, 255, 255, 0.06), 0 4px 12px rgba(0, 0, 0, 0.30);
+  --shadow-lg: 0 0 0 1px rgba(255, 255, 255, 0.07), 0 10px 28px rgba(0, 0, 0, 0.45);
+  --shadow-xl: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 18px 44px rgba(0, 0, 0, 0.55);
 }

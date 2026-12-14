@@ -12,58 +12,58 @@
    ============================================================ */
 
 :root {
-  /* ---- 浅色:纸感底色 + 深色文本。ANSI 取各色的深档,保证白底可读 ---- */
-  --term-bg:        #f4f9fb;
-  --term-fg:        #06323d;
-  --term-cursor:    #0891b2;
-  --term-selection: rgba(8, 145, 178, 0.20);
+  /* ---- 浅色:石墨浅灰底 + 墨色文本。ANSI 取各色的深档,保证白底可读 ---- */
+  --term-bg:        #f7f8fa;
+  --term-fg:        #16181c;
+  --term-cursor:    #0f766e;
+  --term-selection: rgba(15, 118, 110, 0.18);
 
-  --term-black:   #06323d;
+  --term-black:   #16181c;
   --term-red:     #be123c;
-  --term-green:   #4d7c0f;
-  --term-yellow:  #b45309;
-  --term-blue:    #0369a1;
+  --term-green:   #15803d;
+  --term-yellow:  #a16207;
+  --term-blue:    #1d4ed8;
   --term-magenta: #7e22ce;
-  --term-cyan:    #0e7490;
-  --term-white:   #9fb8c0;
+  --term-cyan:    #0f766e;
+  --term-white:   #a3a9b3;
 
-  --term-bright-black:   #4a7d8b;
+  --term-bright-black:   #5b626d;
   --term-bright-red:     #e11d48;
-  --term-bright-green:   #5c920c;
-  --term-bright-yellow:  #c76a05;
-  --term-bright-blue:    #0284c7;
+  --term-bright-green:   #16803a;
+  --term-bright-yellow:  #b45309;
+  --term-bright-blue:    #2563eb;
   --term-bright-magenta: #9333ea;
-  --term-bright-cyan:    #0891b2;
-  --term-bright-white:   #dceaef;
+  --term-bright-cyan:    #0d8a80;
+  --term-bright-white:   #e4e7ec;
 
   /* 界面里引用终端语汇的地方(AI 回复里的命令块、录制回放器) */
-  --term-code-fg: #0e7490;
+  --term-code-fg: #0f766e;
 }
 
 [data-theme="dark"] {
-  /* ---- 深色:比 --surface-sunken 再深一档的近黑,让输出文本浮起来 ---- */
-  --term-bg:        #01171e;
-  --term-fg:        #ccf5ff;
-  --term-cursor:    #22d3ee;
-  --term-selection: rgba(34, 211, 238, 0.30);
+  /* ---- 深色:比 --surface-sunken 再深一档的石墨近黑,让输出文本浮起来 ---- */
+  --term-bg:        #0d0f12;
+  --term-fg:        #c9ced6;
+  --term-cursor:    #5eead4;
+  --term-selection: rgba(94, 234, 212, 0.22);
 
-  --term-black:   #0a2730;
-  --term-red:     #ff6b81;
-  --term-green:   #a3e635;
-  --term-yellow:  #fcd34d;
-  --term-blue:    #38bdf8;
-  --term-magenta: #c084fc;
-  --term-cyan:    #22d3ee;
-  --term-white:   #a8cdd8;
+  --term-black:   #1c1f24;
+  --term-red:     #f2555a;
+  --term-green:   #3ecf8e;
+  --term-yellow:  #f5c454;
+  --term-blue:    #6aa8ff;
+  --term-magenta: #c58cf5;
+  --term-cyan:    #5eead4;
+  --term-white:   #b6bcc6;
 
-  --term-bright-black:   #5a8896;
-  --term-bright-red:     #ff9db0;
-  --term-bright-green:   #c5f26a;
-  --term-bright-yellow:  #fde68a;
-  --term-bright-blue:    #7dd3fc;
-  --term-bright-magenta: #d8b4fe;
-  --term-bright-cyan:    #67e8f9;
-  --term-bright-white:   #e8f7fb;
+  --term-bright-black:   #6e7682;
+  --term-bright-red:     #ff8a8d;
+  --term-bright-green:   #7ee2b0;
+  --term-bright-yellow:  #fbd98a;
+  --term-bright-blue:    #9cc4ff;
+  --term-bright-magenta: #dcb3fb;
+  --term-bright-cyan:    #99f6e4;
+  --term-bright-white:   #eceef1;
 
-  --term-code-fg: #67e8f9;
+  --term-code-fg: #5eead4;
 }
