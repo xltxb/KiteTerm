@@ -73,93 +73,93 @@
   /* ============================================================
      SEMANTIC — Light (default)
      ============================================================ */
-  --surface-page:    #eef4f7;
+  --surface-page:    #f4f5f7;
   --surface-card:    #ffffff;
-  --surface-sunken:  #e4eef2;
+  --surface-sunken:  #eceef1;
   --surface-raised:  #ffffff;
-  --surface-inverse: #06323d;
-  --surface-overlay: rgba(6, 50, 61, 0.45);
+  --surface-inverse: #16181c;
+  --surface-overlay: rgba(17, 19, 22, 0.45);
   /* 悬停垫色:叠加在所在面之上,深浅主题各自朝"更近前景"的方向走。
      不要拿 --surface-sunken 当悬停色 —— 深色主题里它比卡片更暗,悬停会往下陷。 */
-  --surface-hover:   rgba(6, 90, 110, 0.06);
+  --surface-hover:   rgba(17, 19, 22, 0.05);
 
-  --border-subtle:   rgba(6, 90, 110, 0.16);
-  --border-default:  rgba(6, 90, 110, 0.28);
-  --border-strong:   rgba(6, 90, 110, 0.48);
+  --border-subtle:   rgba(17, 19, 22, 0.09);
+  --border-default:  rgba(17, 19, 22, 0.16);
+  --border-strong:   rgba(17, 19, 22, 0.30);
 
-  --text-strong:     #06323d;
-  --text-body:       #0d4a5a;
-  --text-muted:      #35606b;
-  --text-faint:      #496c78;
+  --text-strong:     #16181c;
+  --text-body:       #2a2e35;
+  --text-muted:      #555c67;
+  --text-faint:      #646b76;
   --text-on-accent:  #ffffff;
-  --text-inverse:    #eef4f7;
+  --text-inverse:    #eceef1;
 
-  --accent:          #0e7490;
-  --accent-hover:    #155e75;
-  --accent-pressed:  #164e63;
-  --accent-subtle:   #e0f2f7;
-  --accent-subtle-border: rgba(8, 145, 178, 0.30);
-  --accent-text:     #0e7490;
+  --accent:          #0f766e;
+  --accent-hover:    #115e59;
+  --accent-pressed:  #134e4a;
+  --accent-subtle:   #e4f3f0;
+  --accent-subtle-border: rgba(15, 118, 110, 0.28);
+  --accent-text:     #0f766e;
 
-  --glow-accent:     #0891b2;
+  --glow-accent:     #14b8a6;
 
-  --success:         #4d7c0f;
-  --success-text:    #3f6212;
-  --success-subtle:  #eef7e0;
+  --success:         #15803d;
+  --success-text:    #166534;
+  --success-subtle:  #e7f5ec;
   --warning:         #b45309;
   --warning-text:    #92400e;
-  --warning-subtle:  #fdf0e0;
+  --warning-subtle:  #fdf1e3;
   --danger:          #be123c;
   --danger-text:     #9f1239;
   --danger-subtle:   #fdeaee;
 
-  --focus-ring:      rgba(8, 145, 178, 0.45);
-  --selection-bg:    #cdeaf2;
+  --focus-ring:      rgba(20, 184, 166, 0.40);
+  --selection-bg:    #cdeee8;
 }
 
 /* ============================================================
-   SEMANTIC — Dark (deep blue-black + neon glow)
+   SEMANTIC — Dark (graphite + mint)
    Apply via <html data-theme="dark"> or [data-theme="dark"] scope.
    ============================================================ */
 [data-theme="dark"] {
-  --surface-page:    #02141a;
-  --surface-card:    #04202a;
-  --surface-sunken:  #010e13;
-  --surface-raised:  #062a37;
-  --surface-inverse: #eef4f7;
-  --surface-overlay: rgba(1, 10, 14, 0.70);
-  --surface-hover:   rgba(34, 211, 238, 0.07);
+  --surface-page:    #16181c;
+  --surface-card:    #1b1e23;
+  --surface-sunken:  #111316;
+  --surface-raised:  #22262c;
+  --surface-inverse: #eceef1;
+  --surface-overlay: rgba(0, 0, 0, 0.60);
+  --surface-hover:   rgba(255, 255, 255, 0.045);
 
-  --border-subtle:   rgba(34, 211, 238, 0.14);
-  --border-default:  rgba(34, 211, 238, 0.26);
-  --border-strong:   rgba(34, 211, 238, 0.50);
+  --border-subtle:   rgba(255, 255, 255, 0.07);
+  --border-default:  rgba(255, 255, 255, 0.12);
+  --border-strong:   rgba(255, 255, 255, 0.22);
 
-  --text-strong:     #ccf5ff;
-  --text-body:       #9fd8e6;
-  --text-muted:      #7fb9c8;
-  --text-faint:      #548a99;
-  --text-on-accent:  #02141a;
-  --text-inverse:    #06323d;
+  --text-strong:     #eceef1;
+  --text-body:       #c9ced6;
+  --text-muted:      #9aa1ac;
+  --text-faint:      #7f8793;
+  --text-on-accent:  #0d0f12;
+  --text-inverse:    #16181c;
 
-  --accent:          #22d3ee;
-  --accent-hover:    #67e8f9;
-  --accent-pressed:  #0e7490;
-  --accent-subtle:   rgba(34, 211, 238, 0.10);
-  --accent-subtle-border: rgba(34, 211, 238, 0.32);
-  --accent-text:     #67e8f9;
+  --accent:          #5eead4;
+  --accent-hover:    #99f6e4;
+  --accent-pressed:  #2dd4bf;
+  --accent-subtle:   rgba(94, 234, 212, 0.10);
+  --accent-subtle-border: rgba(94, 234, 212, 0.28);
+  --accent-text:     #5eead4;
 
-  --glow-accent:     #22d3ee;
+  --glow-accent:     #5eead4;
 
-  --success:         #a3e635;
-  --success-text:    #bef264;
-  --success-subtle:  rgba(163, 230, 53, 0.12);
-  --warning:         #fcd34d;
-  --warning-text:    #fde68a;
-  --warning-subtle:  rgba(252, 211, 77, 0.12);
-  --danger:          #fb7185;
-  --danger-text:     #fda4af;
-  --danger-subtle:   rgba(251, 113, 133, 0.12);
+  --success:         #3ecf8e;
+  --success-text:    #6ee7a8;
+  --success-subtle:  rgba(62, 207, 142, 0.12);
+  --warning:         #f5b544;
+  --warning-text:    #fcd38a;
+  --warning-subtle:  rgba(245, 181, 68, 0.12);
+  --danger:          #f2555a;
+  --danger-text:     #ff9592;
+  --danger-subtle:   rgba(242, 85, 90, 0.12);
 
-  --focus-ring:      rgba(34, 211, 238, 0.55);
-  --selection-bg:    rgba(34, 211, 238, 0.28);
+  --focus-ring:      rgba(94, 234, 212, 0.45);
+  --selection-bg:    rgba(94, 234, 212, 0.22);
 }
