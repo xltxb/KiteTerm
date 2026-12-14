@@ -41,12 +41,11 @@
 .screen-inner.medium { max-width: 880px; }
 .screen-inner.wide { max-width: 960px; }
 .eyebrow {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  letter-spacing: 0.09em;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  letter-spacing: var(--tracking-normal);
   color: var(--accent-text);
   margin-bottom: 6px;
-  text-transform: uppercase;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -265,11 +264,10 @@
   border-radius: var(--radius-xs);
   border: 1px solid currentColor;
   background: transparent;
-  font-family: var(--font-mono);
-  font-size: 10px;
+  font-family: var(--font-sans);
+  font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  letter-spacing: var(--tracking-normal);
   white-space: nowrap;
 }
 .badge .dot { width: 6px; height: 6px; border-radius: var(--radius-full); background: currentColor; }
@@ -713,11 +711,10 @@
   border-bottom: 1px solid var(--border-subtle);
 }
 .panel-title {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 12px;
   font-weight: var(--weight-semibold);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  letter-spacing: var(--tracking-normal);
   color: var(--text-muted);
 }
 .panel-body { padding: 10px 14px; }
@@ -1007,10 +1004,9 @@
 .readout.inline .readout-value { font-size: var(--ui-xs); }
 .readout.inline .readout-unit { font-size: var(--ui-xs); }
 .readout-label {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  letter-spacing: var(--tracking-normal);
   color: var(--text-faint);
 }
 .readout-value {
