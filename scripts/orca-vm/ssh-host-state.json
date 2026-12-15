@@ -1,0 +1,11 @@
+{
+  "host": "",
+  "sshPort": 22,
+  "sshUsername": "",
+  "identityFile": "",
+  "jumpHost": "",
+  "proxyCommand": "",
+  "projectRoot": "",
+  "repoUrl": "https://github.com/xltxb/KiteTerm.git",
+  "repoRef": "main"
+}

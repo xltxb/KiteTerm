@@ -1,0 +1,18 @@
+# Orca per-workspace environment config.
+# Host details live in scripts/orca-vm/ssh-host-state.json (non-secret) or ORCA_SSH_* env vars.
+environmentRecipes:
+  - id: ssh-host
+    name: SSH Host
+    create: ./scripts/orca-vm/ssh-host-create.sh
+    # Persistent host: nothing to tear down; Orca manages its own SSH relay.
+    destroy: none
+    timeoutSeconds:
+      create: 600
+    passEnv: ['ORCA_SSH_*', SSH_AUTH_SOCK]
+
+scripts:
+  # Runs in each workspace: install frontend deps for desktop/.
+  setup: |
+    set -e
+    corepack enable >/dev/null 2>&1 || true
+    pnpm -C desktop install --frozen-lockfile
