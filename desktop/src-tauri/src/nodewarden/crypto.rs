@@ -123,7 +123,7 @@ pub fn decrypt_str(enc: &str, key: &SymKey) -> Result<Zeroizing<String>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use cbc::cipher::BlockEncryptMut;
 
@@ -132,7 +132,7 @@ mod tests {
     const PBKDF2_HASH: &str = "wmyadRMyBZOH7P/a/ucTCbSghKgdzDpPqUnu/DAVtSw=";
     const ARGON2_HASH: &str = "PR6UjYmjmppTYcdyTiNbAhPJuQQOmynKbdEl1oyi/iQ=";
 
-    fn encrypt_type2(plain: &[u8], key: &SymKey, iv: [u8; 16]) -> String {
+    pub(crate) fn encrypt_type2(plain: &[u8], key: &SymKey, iv: [u8; 16]) -> String {
         let mut buf = vec![0u8; plain.len() + 16];
         buf[..plain.len()].copy_from_slice(plain);
         let ct = cbc::Encryptor::<Aes256>::new(key.enc.as_slice().into(), (&iv).into())
