@@ -1,8 +1,14 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Check, Plus, X } from "lucide-react";
 import { Button, TextInput } from "@/components/ui";
+import { ipc } from "@/ipc";
+import { useNodeWardenStore } from "@/stores/nodewarden";
 import { useDataStore } from "@/stores/data";
-import type { Host } from "@/types";
+import type { Host, VaultItem } from "@/types";
+
+/** 认证方式下拉里代表「NodeWarden 条目」的值(与密钥 id 不会冲突) */
+const VAULT = "__nodewarden__";
+const KIND_LABEL: Record<VaultItem["kind"], string> = { login: "登录", sshKey: "SSH 密钥" };
 
 /** 新建 / 编辑主机 */
 export function HostModal({ edit, onClose }: { edit?: Host; onClose: () => void }) {
@@ -13,7 +19,22 @@ export function HostModal({ edit, onClose }: { edit?: Host; onClose: () => void 
       : { name: "", addr: "", port: "22", user: "root", groupId: groups[0]?.id ?? "", keyId: keys[0]?.id ?? "", tags: "" },
   );
   const set = (k: string, v: string) => setForm((f) => ({ ...f, [k]: v }));
-  const valid = form.name.trim() && form.addr.trim();
+  // 团队主机不允许绑定 NodeWarden 条目
+  const personal = !edit?.space || edit.space === "personal";
+  const [vaultItemId, setVaultItemId] = useState<string | null>(edit?.vaultItemId ?? null);
+  const [auth, setAuth] = useState(personal && edit?.vaultItemId ? VAULT : form.keyId);
+  const useVault = auth === VAULT;
+  const valid = form.name.trim() && form.addr.trim() && (!useVault || vaultItemId);
+  const nwUnlocked = useNodeWardenStore((s) => s.status.unlocked);
+
+  const chooseAuth = (v: string) => {
+    setAuth(v);
+    if (v === VAULT) {
+      if (!useNodeWardenStore.getState().status.unlocked) useNodeWardenStore.getState().openUnlock();
+    } else {
+      set("keyId", v);
+    }
+  };
 
   // 内联新建分组:创建后直接选中,避免为了建组中断填写流程
   const [creatingGroup, setCreatingGroup] = useState<string | null>(null);
@@ -69,12 +90,18 @@ export function HostModal({ edit, onClose }: { edit?: Host; onClose: () => void 
           </div>
           <div>
             <label className="input-label">认证密钥</label>
-            <select className="input w-full" value={form.keyId} onChange={(e) => set("keyId", e.target.value)}>
+            <select className="input w-full" value={auth} onChange={(e) => chooseAuth(e.target.value)}>
               {keys.map((k) => <option key={k.id} value={k.id}>{k.name}</option>)}
               <option value="">(密码认证)</option>
+              {personal && <option value={VAULT}>NodeWarden 条目</option>}
             </select>
           </div>
         </div>
+        {useVault && (
+          <div className="mt-12">
+            <VaultItemPicker unlocked={nwUnlocked} value={vaultItemId} onChange={setVaultItemId} />
+          </div>
+        )}
         <div className="mt-12">
           <TextInput label="标签(逗号分隔)" placeholder="nginx, node" value={form.tags} onChange={(e) => set("tags", e.target.value)} />
         </div>
@@ -91,7 +118,9 @@ export function HostModal({ edit, onClose }: { edit?: Host; onClose: () => void 
                 port: Number(form.port) || 22,
                 user: form.user.trim() || "root",
                 groupId: form.groupId,
-                keyId: form.keyId || null,
+                // 条目与密钥互斥:选条目时清空密钥,反之清空条目(团队主机不发送条目字段)
+                keyId: useVault ? null : form.keyId || null,
+                ...(personal ? { vaultItemId: useVault ? vaultItemId : null } : {}),
                 tags: form.tags.split(",").map((t) => t.trim()).filter(Boolean),
               });
               onClose();
@@ -100,6 +129,74 @@ export function HostModal({ edit, onClose }: { edit?: Host; onClose: () => void 
             {edit ? "保存" : "创建"}
           </Button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+/** NodeWarden 条目选择:解锁后搜索(去抖 250ms),选中即绑定 */
+function VaultItemPicker({ unlocked, value, onChange }: { unlocked: boolean; value: string | null; onChange: (id: string) => void }) {
+  const [query, setQuery] = useState("");
+  const [items, setItems] = useState<VaultItem[]>([]);
+  const [bound, setBound] = useState<VaultItem | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!unlocked) return;
+    let alive = true;
+    const t = setTimeout(() => {
+      ipc.nodewardenListItems(query.trim()).then(
+        (r) => { if (alive) { setItems(r); setError(null); } },
+        (e) => { if (alive) setError(String(e)); },
+      );
+    }, 250);
+    return () => { alive = false; clearTimeout(t); };
+  }, [unlocked, query]);
+
+  // 已绑定条目的名称:解锁后按 id 查一次
+  useEffect(() => {
+    if (!unlocked || !value) { setBound(null); return; }
+    if (bound?.id === value) return;
+    const hit = items.find((i) => i.id === value);
+    if (hit) { setBound(hit); return; }
+    let alive = true;
+    ipc.nodewardenListItems("").then((r) => { if (alive) setBound(r.find((i) => i.id === value) ?? null); }, () => {});
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [unlocked, value]);
+
+  if (!unlocked) {
+    return (
+      <div className="row gap-8 fs-sm t-muted">
+        <span className="grow">{value ? "已绑定条目(解锁后显示名称)" : "NodeWarden 已上锁,解锁后可选择条目"}</span>
+        <Button variant="outline" onClick={() => useNodeWardenStore.getState().openUnlock()}>解锁</Button>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <label className="input-label">NodeWarden 条目</label>
+      {value && (
+        <div className="fs-sm t-muted mb-8">已绑定:<span className="t-strong">{bound ? bound.name : "(条目不存在或已删除)"}</span></div>
+      )}
+      <TextInput placeholder="搜索条目…" className="w-full" value={query} onChange={(e) => setQuery(e.target.value)} />
+      {error && <div className="fs-sm t-danger mt-8">{error}</div>}
+      <div className="card mt-8 nw-items">
+        {items.length === 0 && <div className="list-row fs-sm t-faint">没有匹配的条目</div>}
+        {items.map((it) => (
+          <div
+            key={it.id}
+            className="list-row hoverable clickable"
+            data-active={it.id === value ? "true" : "false"}
+            onClick={() => { onChange(it.id); setBound(it); }}
+          >
+            <span className="grow t-strong">{it.name}</span>
+            <span className="fs-sm t-faint">{KIND_LABEL[it.kind]}</span>
+            {it.username && <span className="fs-sm t-muted mono">{it.username}</span>}
+            {it.id === value && <Check size={14} />}
+          </div>
+        ))}
       </div>
     </div>
   );

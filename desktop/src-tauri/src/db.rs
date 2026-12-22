@@ -277,6 +277,7 @@ impl Db {
         )?;
         add_column_if_missing(&conn, "certs", "owner_device_id", "TEXT NOT NULL DEFAULT ''")?;
         migrate_spaces(&conn)?;
+        add_column_if_missing(&conn, "hosts", "vault_item_id", "TEXT")?;
         let db = Self { conn: Mutex::new(conn), data_dir };
         db.seed_groups()?;
         db.ensure_device_id()?;
@@ -483,7 +484,7 @@ impl Db {
     pub fn list_hosts(&self) -> Result<Vec<Host>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, addr, port, user, group_id, tags, key_id, last_connected_at, space
+            "SELECT id, name, addr, port, user, group_id, tags, key_id, last_connected_at, space, vault_item_id
              FROM hosts ORDER BY sort, name",
         )?;
         let rows = stmt
@@ -498,6 +499,7 @@ impl Db {
                     group_id: r.get(5)?,
                     tags: serde_json::from_str(&tags).unwrap_or_default(),
                     key_id: r.get(7)?,
+                    vault_item_id: r.get(10)?,
                     last_connected_at: r.get(8)?,
                     latency_ms: None,
                     space: r.get(9)?,
@@ -517,15 +519,25 @@ impl Db {
     pub fn save_host(&self, input: HostInput) -> Result<Host> {
         let id = input.id.clone().unwrap_or_else(uid);
         let exists = input.id.is_some();
+        let mut input = input;
+        input.vault_item_id = input.vault_item_id.filter(|v| !v.is_empty());
         if exists {
-            self.ensure_writable(&self.space_of("host", &id)?)?;
+            let space = self.space_of("host", &id)?;
+            self.ensure_writable(&space)?;
+            if space != PERSONAL && input.vault_item_id.is_some() {
+                return Err(crate::error::AppError("团队主机不能绑定 NodeWarden 条目".into()));
+            }
+        }
+        // 绑定 NodeWarden 条目与本地密钥互斥
+        if input.vault_item_id.is_some() {
+            input.key_id = None;
         }
         let conn = self.conn.lock().unwrap();
         if exists {
             conn.execute(
                 "UPDATE hosts SET name=?2, addr=COALESCE(?3, addr), port=COALESCE(?4, port),
                  user=COALESCE(?5, user), group_id=COALESCE(?6, group_id),
-                 tags=COALESCE(?7, tags), key_id=?8, updated_at=?9 WHERE id=?1",
+                 tags=COALESCE(?7, tags), key_id=?8, updated_at=?9, vault_item_id=?10 WHERE id=?1",
                 params![
                     id,
                     input.name,
@@ -535,7 +547,8 @@ impl Db {
                     input.group_id,
                     input.tags.map(|t| serde_json::to_string(&t).unwrap()),
                     input.key_id,
-                    now()
+                    now(),
+                    input.vault_item_id
                 ],
             )?;
         } else {
@@ -545,8 +558,8 @@ impl Db {
                 |r| r.get(0),
             )?;
             conn.execute(
-                "INSERT INTO hosts (id, name, addr, port, user, group_id, tags, key_id, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO hosts (id, name, addr, port, user, group_id, tags, key_id, updated_at, vault_item_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     id,
                     input.name,
@@ -556,7 +569,8 @@ impl Db {
                     input.group_id.unwrap_or(default_group),
                     serde_json::to_string(&input.tags.unwrap_or_default()).unwrap(),
                     input.key_id,
-                    now()
+                    now(),
+                    input.vault_item_id
                 ],
             )?;
         }
@@ -1205,6 +1219,10 @@ impl Db {
                 .optional()?
                 .unwrap_or_default()
         };
+        let mut h = h.clone();
+        if h.space != PERSONAL {
+            h.vault_item_id = None;
+        }
         Ok(serde_json::to_string(&serde_json::json!({ "host": h, "groupName": group_name }))?)
     }
 
@@ -1570,12 +1588,13 @@ impl Db {
     pub fn upsert_host_raw(&self, h: &Host) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO hosts (id, name, addr, port, user, group_id, tags, key_id, last_connected_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(id) DO UPDATE SET name=?2, addr=?3, port=?4, user=?5, group_id=?6, tags=?7, key_id=?8",
+            "INSERT INTO hosts (id, name, addr, port, user, group_id, tags, key_id, last_connected_at, updated_at, vault_item_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET name=?2, addr=?3, port=?4, user=?5, group_id=?6, tags=?7, key_id=?8, vault_item_id=?11",
             params![
                 h.id, h.name, h.addr, h.port as i64, h.user, h.group_id,
-                serde_json::to_string(&h.tags).unwrap(), h.key_id, h.last_connected_at, now()
+                serde_json::to_string(&h.tags).unwrap(), h.key_id, h.last_connected_at, now(),
+                h.vault_item_id.as_deref().filter(|v| !v.is_empty())
             ],
         )?;
         Ok(())
@@ -2176,7 +2195,7 @@ mod team_space_tests {
         let h = db
             .save_host(HostInput {
                 id: None, name: "web".into(), addr: Some("10.0.0.1".into()), port: None,
-                user: None, group_id: None, tags: None, key_id: Some("k-personal".into()),
+                user: None, group_id: None, tags: None, key_id: Some("k-personal".into()), vault_item_id: None,
             })
             .unwrap();
         let f = db
@@ -2193,6 +2212,69 @@ mod team_space_tests {
         assert!(db.get_host(&h.id).is_err());
     }
 
+    fn hin(id: Option<String>, key: Option<&str>, item: Option<&str>) -> HostInput {
+        HostInput {
+            id, name: "web".into(), addr: Some("10.0.0.1".into()), port: None,
+            user: None, group_id: None, tags: None,
+            key_id: key.map(Into::into), vault_item_id: item.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn host_vault_item_roundtrip() {
+        let db = db("nw-roundtrip");
+        let h = db.save_host(hin(None, None, Some("item-1"))).unwrap();
+        assert_eq!(db.get_host(&h.id).unwrap().vault_item_id.as_deref(), Some("item-1"));
+        let h = db.save_host(hin(Some(h.id), None, None)).unwrap();
+        assert_eq!(h.vault_item_id, None, "清空绑定要落库");
+    }
+
+    #[test]
+    fn vault_item_clears_key_id() {
+        let db = db("nw-exclusive");
+        let h = db.save_host(hin(None, Some("k1"), Some("item-1"))).unwrap();
+        assert_eq!(h.vault_item_id.as_deref(), Some("item-1"));
+        assert_eq!(h.key_id, None, "绑定条目后不再引用本地密钥");
+        let h = db.save_host(hin(Some(h.id), Some("k1"), None)).unwrap();
+        assert_eq!(h.key_id.as_deref(), Some("k1"));
+        assert_eq!(h.vault_item_id, None);
+    }
+
+    #[test]
+    fn team_host_rejects_vault_item() {
+        let db = db("nw-team-reject");
+        team(&db, "member");
+        let h = db.save_host(hin(None, None, None)).unwrap();
+        let tid = db.move_entity("host", &h.id, T).unwrap();
+        let e = db.save_host(hin(Some(tid.clone()), None, Some("item-1"))).unwrap_err();
+        assert!(e.to_string().contains("团队主机不能绑定 NodeWarden 条目"), "{e}");
+        assert_eq!(db.get_host(&tid).unwrap().vault_item_id, None);
+    }
+
+    #[test]
+    fn move_to_team_clears_vault_item() {
+        let db = db("nw-move");
+        team(&db, "member");
+        let h = db.save_host(hin(None, None, Some("item-1"))).unwrap();
+        let tid = db.move_entity("host", &h.id, T).unwrap();
+        assert_eq!(db.get_host(&tid).unwrap().vault_item_id, None);
+    }
+
+    #[test]
+    fn upsert_host_raw_keeps_vault_item() {
+        let db = db("nw-upsert");
+        let mut h = db.save_host(hin(None, None, None)).unwrap();
+        h.vault_item_id = Some("item-9".into());
+        db.upsert_host_raw(&h).unwrap();
+        assert_eq!(db.get_host(&h.id).unwrap().vault_item_id.as_deref(), Some("item-9"));
+        h.vault_item_id = None;
+        db.upsert_host_raw(&h).unwrap();
+        assert_eq!(db.get_host(&h.id).unwrap().vault_item_id, None);
+        h.vault_item_id = Some(String::new());
+        db.upsert_host_raw(&h).unwrap();
+        assert_eq!(db.get_host(&h.id).unwrap().vault_item_id, None);
+    }
+
     #[test]
     fn 清空团队空间_个人引用随之清理() {
         let db = db("purge");
@@ -2200,7 +2282,7 @@ mod team_space_tests {
         let th = db
             .save_host(HostInput {
                 id: None, name: "team-web".into(), addr: Some("10.0.0.2".into()), port: None,
-                user: None, group_id: None, tags: None, key_id: None,
+                user: None, group_id: None, tags: None, key_id: None, vault_item_id: None,
             })
             .unwrap();
         let th = db.move_entity("host", &th.id, T).unwrap();
@@ -2209,7 +2291,7 @@ mod team_space_tests {
         let ph = db
             .save_host(HostInput {
                 id: None, name: "mine".into(), addr: Some("10.0.0.3".into()), port: None,
-                user: None, group_id: None, tags: None, key_id: None,
+                user: None, group_id: None, tags: None, key_id: None, vault_item_id: None,
             })
             .unwrap();
         let via_team = db

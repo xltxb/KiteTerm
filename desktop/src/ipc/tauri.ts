@@ -181,6 +181,16 @@ export function createTauriIpc(): KiteIpc {
     onBridgeScreenConsentClosed: (cb) => sub<string>("bridge://screen-consent-closed", cb),
     onBridgeActivityChanged: (cb) => sub<null>("bridge://activity-changed", () => cb()),
 
+    nodewardenStatus: () => invoke("nodewarden_status"),
+    nodewardenLogin: (serverUrl, email, password, totp) => invoke("nodewarden_login", { serverUrl, email, password, totp }),
+    nodewardenUnlock: (password) => invoke("nodewarden_unlock", { password }),
+    nodewardenLock: () => invoke("nodewarden_lock"),
+    nodewardenLogout: () => invoke("nodewarden_logout"),
+    nodewardenListItems: (query) => invoke("nodewarden_list_items", { query }),
+    onNodewardenPending: (cb) => sub<{ count: number }>("nodewarden://pending", (p) => cb(p.count)),
+    onNodewardenLocked: (cb) => sub<null>("nodewarden://locked", () => cb()),
+    onNodewardenUnlocked: (cb) => sub<null>("nodewarden://unlocked", () => cb()),
+
     restoreTargets: () => invoke("restore_targets"),
     appQuit: () => invoke("app_quit"),
     onCloseRequested: (cb) => sub<number>("app://close-requested", cb),

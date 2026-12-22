@@ -4,6 +4,7 @@ import { pickDirectory } from "@/lib/dialog";
 import { useFeaturesStore } from "@/stores/features";
 import { useUiStore } from "@/stores/ui";
 import { BridgeSection } from "./settings/BridgeSection";
+import { NodeWardenSection } from "./settings/NodeWardenSection";
 import { settingsSubset } from "@/lib/mobileView";
 
 const BEHAVIORS = [
@@ -129,6 +130,8 @@ export function SettingsScreen() {
             </div>
           </div>
         </div>}
+
+        {show.nodewarden && <NodeWardenSection />}
 
         {show.bridge && <BridgeSection />}
 

@@ -2,6 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { BridgePairDialog } from "@/components/BridgePairDialog";
 import { BridgeScreenDialog } from "@/components/BridgeScreenDialog";
 import { BridgeApprovalDialog } from "@/components/BridgeApprovalDialog";
+import { NodeWardenUnlockDialog } from "@/components/NodeWardenUnlockDialog";
+import { NodeWardenLockedBanner } from "@/components/NodeWardenLockedBanner";
+import { useNodeWardenStore } from "@/stores/nodewarden";
+import { nodewardenErrorKind } from "@/lib/nodewarden";
 import { ipc } from "@/ipc";
 import { reconnectTargets, shouldMask } from "@/lib/lifecycle";
 import { Sidebar } from "./Sidebar";
@@ -53,18 +57,42 @@ export function App() {
     // 读完同步状态再自动拉一次:启动即把别的设备上的改动带过来
     void loadSync().then(() => useSyncStore.getState().autoSync());
     void loadFeatures();
+    // NodeWarden:订阅上锁/解锁/等待事件(wire 内含首次 refresh,重复调用无副作用)
+    useNodeWardenStore.getState().wire();
+    void useNodeWardenStore.getState().refresh();
 
     // 启动恢复会话(设置关闭时后端返回空列表)
     if (!restored.current) {
       restored.current = true;
       void (async () => {
         const targets = await ipc.restoreTargets();
+        // 因 NodeWarden 上锁 / 未登录而失败的会话:解锁一次后全部重开
+        const vaultFailed: string[] = [];
+        let needLogin = false;
         for (const hostId of targets) {
           try {
             await useSessionStore.getState().open(hostId);
-          } catch {
-            // 需要密码或主机不可达的会话跳过,由用户手动重连
+          } catch (err) {
+            const kind = nodewardenErrorKind(String(err));
+            if (kind === "locked" || kind === "notConfigured") {
+              vaultFailed.push(hostId);
+              if (kind === "notConfigured") needLogin = true;
+            }
+            // 其余(需要密码或主机不可达)跳过,由用户手动重连
           }
+        }
+        if (vaultFailed.length) {
+          useNodeWardenStore.getState().openUnlock(() => {
+            void (async () => {
+              for (const hostId of vaultFailed) {
+                try {
+                  await useSessionStore.getState().open(hostId);
+                } catch {
+                  /* 解锁后仍失败的跳过 */
+                }
+              }
+            })();
+          }, { login: needLogin });
         }
       })();
     }
@@ -179,6 +207,7 @@ export function App() {
       {masked && <div className="privacy-mask" aria-hidden="true">KiteTerm</div>}
       {!compact && <Sidebar />}
       <main className="app-main">
+        <NodeWardenLockedBanner />
         {/* 终端界面始终挂载,避免切屏丢失 xterm DOM;其余界面按需渲染 */}
         <div className="screen-slot" data-visible={screen === "terminal" ? "true" : "false"}>
           <TerminalScreen />
@@ -200,6 +229,7 @@ export function App() {
       <BridgePairDialog />
       <BridgeScreenDialog />
       <BridgeApprovalDialog />
+      <NodeWardenUnlockDialog />
     </div>
   );
 }

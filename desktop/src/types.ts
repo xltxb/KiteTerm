@@ -35,6 +35,8 @@ export interface Host {
   latencyMs: number | null;
   /** 所属空间:personal 或 team:{tid}(旧后端没有此字段,按个人处理) */
   space?: string;
+  /** 绑定的 NodeWarden 保险库条目 ID;null = 不使用保险库 */
+  vaultItemId?: string | null;
 }
 
 export interface SshKey {
@@ -399,4 +401,20 @@ export interface BridgeClient {
   createdAt: string;
   lastUsedAt: string | null;
   online: boolean;
+}
+
+/** NodeWarden 保险库状态 */
+export interface NodeWardenStatus {
+  configured: boolean;
+  unlocked: boolean;
+  serverUrl?: string | null;
+  email?: string | null;
+}
+
+/** 保险库条目(账号密码或 SSH 私钥) */
+export interface VaultItem {
+  id: string;
+  name: string;
+  kind: "login" | "sshKey";
+  username?: string | null;
 }

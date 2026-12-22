@@ -65,7 +65,7 @@ pub(crate) struct Snapshot {
 }
 
 /// 桶内 oplog 条目的明文结构(整体加密后落桶)
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WireOp {
     pub(crate) entity: String,
@@ -1545,7 +1545,7 @@ mod store_tests {
         let h = db
             .save_host(crate::models::HostInput {
                 id: None, name: "web".into(), addr: Some("h".into()), port: None, user: None,
-                group_id: None, tags: None, key_id: None,
+                group_id: None, tags: None, key_id: None, vault_item_id: None,
             })
             .unwrap();
         let new = db.move_entity("host", &h.id, "team:t1").unwrap();

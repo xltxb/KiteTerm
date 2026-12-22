@@ -83,7 +83,7 @@ async fn main() {
             user: Some("root".into()),
             group_id: None,
             tags: Some(vec!["同步测试".into()]),
-            key_id: None,
+            key_id: None, vault_item_id: None,
         })
         .unwrap();
     let snip = db_a
@@ -124,7 +124,7 @@ async fn main() {
         user: None,
         group_id: None,
         tags: None,
-        key_id: None,
+        key_id: None, vault_item_id: None,
     })
     .unwrap();
     sync::sync_once(&db_b, &v_b).await.expect("B push rename");
@@ -155,8 +155,8 @@ async fn main() {
 
     // 5) 并发冲突:A、B 离线同时改同一主机,双方同步两轮后必须收敛到同一结果
     let hid = host.id.clone();
-    db_a.save_host(HostInput { id: Some(hid.clone()), name: "conflict-A".into(), addr: None, port: None, user: None, group_id: None, tags: None, key_id: None }).unwrap();
-    db_b.save_host(HostInput { id: Some(hid.clone()), name: "conflict-B".into(), addr: None, port: None, user: None, group_id: None, tags: None, key_id: None }).unwrap();
+    db_a.save_host(HostInput { id: Some(hid.clone()), name: "conflict-A".into(), addr: None, port: None, user: None, group_id: None, tags: None, key_id: None, vault_item_id: None }).unwrap();
+    db_b.save_host(HostInput { id: Some(hid.clone()), name: "conflict-B".into(), addr: None, port: None, user: None, group_id: None, tags: None, key_id: None, vault_item_id: None }).unwrap();
     for _ in 0..2 {
         sync::sync_once(&db_a, &v_a).await.unwrap();
         sync::sync_once(&db_b, &v_b).await.unwrap();
@@ -300,7 +300,7 @@ async fn main() {
             user: Some("root".into()),
             group_id: Some(grp.id.clone()),
             tags: None,
-            key_id: None,
+            key_id: None, vault_item_id: None,
         })
         .unwrap();
     sync::sync_once(&db_a, &v_a).await.unwrap();

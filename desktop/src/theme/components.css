@@ -1285,3 +1285,9 @@
   background: var(--term-bg);
   color: var(--text-faint); font-family: var(--font-mono, monospace); letter-spacing: 0.2em;
 }
+
+/* NodeWarden 上锁提示条:贴在主区顶部,桌面与手机共用 */
+.nw-banner { flex-shrink: 0; align-items: center; border-radius: 0; }
+.nw-items { max-height: 220px; overflow-y: auto; }
+.nw-items .list-row { padding-top: 8px; padding-bottom: 8px; }
+.nw-items .list-row[data-active="true"] { background: var(--surface-hover); }

@@ -6,7 +6,7 @@
 #[cfg(test)]
 mod e2e;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,6 +37,8 @@ pub struct ActiveForward {
 #[derive(Default)]
 pub struct ForwardManager {
     pub active: Mutex<HashMap<String, ActiveForward>>,
+    /// 启动恢复时因 NodeWarden 上锁而暂缓的规则 id:保持启用,解锁后再恢复
+    pub deferred: Mutex<HashSet<String>>,
 }
 
 impl ForwardManager {
@@ -119,7 +121,7 @@ pub(crate) fn remote_host_connector(
             let (db, vault, host_id, password) = (db.clone(), vault.clone(), host_id.clone(), password.clone());
             Box::pin(async move {
                 let pw = password.as_ref().as_ref().map(|p| p.as_str());
-                let (handle, _, _, r_targets) = ssh::connect_host_full(db, &vault, &host_id, pw).await?;
+                let (handle, _, _, r_targets) = ssh::connect_host_full(db, &vault, &host_id, pw, crate::nodewarden::ConnectOrigin::Background).await?;
                 Ok((handle, r_targets))
             })
         }),
@@ -174,11 +176,67 @@ async fn handle_for_host(
     if let Some(h) = existing {
         return Ok(h);
     }
-    let (h, _, _) = ssh::connect_host(db.clone(), vault, host_id, password).await?;
+    let (h, _, _) = ssh::connect_host(db.clone(), vault, host_id, password, crate::nodewarden::ConnectOrigin::Background).await?;
     Ok(h)
 }
 
-/// 应用启动时恢复所有启用中的转发规则;起不来的规则自动置为停用
+/// 启动恢复失败后的处置
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RestoreFailure {
+    /// NodeWarden 上锁 / 未登录:保持启用,登记为待解锁,解锁后重试
+    Defer,
+    /// 其他错误:置为停用
+    Disable,
+}
+
+pub(crate) fn restore_failure(err: &str) -> RestoreFailure {
+    match ssh::reconnect_failure(err) {
+        ssh::ReconnectFailure::VaultLocked => RestoreFailure::Defer,
+        ssh::ReconnectFailure::Retry => RestoreFailure::Disable,
+    }
+}
+
+async fn restore_rules<R: Runtime>(
+    app: AppHandle<R>,
+    db: Arc<Db>,
+    vault: Arc<Vault>,
+    sessions: Arc<SessionManager>,
+    forwards: Arc<ForwardManager>,
+    rules: Vec<ForwardRule>,
+) {
+    for rule in rules {
+        if forwards.active.lock().unwrap().contains_key(&rule.id) {
+            continue; // 期间已被用户手动启用
+        }
+        if let Err(e) = start_forward(
+            app.clone(),
+            db.clone(),
+            vault.clone(),
+            sessions.clone(),
+            forwards.clone(),
+            rule.clone(),
+            None, // 启动恢复时没有密码:只配了密码的主机会恢复失败并被置为停用
+        )
+        .await
+        {
+            match restore_failure(&e.0) {
+                RestoreFailure::Defer => {
+                    // 后台取凭据时已登记 pending,顶部横幅会提示;这里静默
+                    forwards.deferred.lock().unwrap().insert(rule.id.clone());
+                }
+                RestoreFailure::Disable => {
+                    eprintln!("[forward] 启动恢复规则 {} 失败: {e}", rule.id);
+                    let _ = db.set_forward_enabled(&rule.id, false);
+                }
+            }
+        }
+    }
+    if let Ok(list) = db.list_forwards() {
+        let _ = app.emit("forward://stats", list);
+    }
+}
+
+/// 应用启动时恢复所有启用中的转发规则;起不来的规则自动置为停用(NodeWarden 上锁的除外)
 pub fn spawn_restore_enabled<R: Runtime>(
     app: AppHandle<R>,
     db: Arc<Db>,
@@ -187,26 +245,31 @@ pub fn spawn_restore_enabled<R: Runtime>(
     forwards: Arc<ForwardManager>,
 ) {
     tokio::spawn(async move {
-        let rules = db.list_forwards().unwrap_or_default();
-        for rule in rules.into_iter().filter(|r| r.enabled) {
-            if let Err(e) = start_forward(
-                app.clone(),
-                db.clone(),
-                vault.clone(),
-                sessions.clone(),
-                forwards.clone(),
-                rule.clone(),
-                None, // 启动恢复时没有密码:只配了密码的主机会恢复失败并被置为停用
-            )
-            .await
-            {
-                eprintln!("[forward] 启动恢复规则 {} 失败: {e}", rule.id);
-                let _ = db.set_forward_enabled(&rule.id, false);
-            }
-        }
-        if let Ok(list) = db.list_forwards() {
-            let _ = app.emit("forward://stats", list);
-        }
+        let rules: Vec<_> = db.list_forwards().unwrap_or_default().into_iter().filter(|r| r.enabled).collect();
+        restore_rules(app, db, vault, sessions, forwards, rules).await;
+    });
+}
+
+/// NodeWarden 解锁后:重新恢复先前因上锁暂缓、且仍处于启用的规则
+pub fn spawn_restore_deferred<R: Runtime>(
+    app: AppHandle<R>,
+    db: Arc<Db>,
+    vault: Arc<Vault>,
+    sessions: Arc<SessionManager>,
+    forwards: Arc<ForwardManager>,
+) {
+    let ids: HashSet<String> = std::mem::take(&mut *forwards.deferred.lock().unwrap());
+    if ids.is_empty() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let rules: Vec<_> = db
+            .list_forwards()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.enabled && ids.contains(&r.id))
+            .collect();
+        restore_rules(app, db, vault, sessions, forwards, rules).await;
     });
 }
 
@@ -676,6 +739,13 @@ mod tests {
     }
 
     /// 停用一条不在活跃表里的规则应安静返回,不 panic 也不动数据
+    #[tokio::test]
+    async fn locked_restore_keeps_enabled() {
+        assert_eq!(restore_failure("NODEWARDEN_LOCKED: NodeWarden 已上锁,请先解锁"), RestoreFailure::Defer);
+        assert_eq!(restore_failure("NODEWARDEN_NOT_CONFIGURED: 尚未登录 NodeWarden"), RestoreFailure::Defer);
+        assert_eq!(restore_failure("监听 127.0.0.1:8080 失败: in use"), RestoreFailure::Disable);
+    }
+
     #[tokio::test]
     async fn stop_on_unknown_rule_is_noop() {
         let db = scratch_db("unknown");
