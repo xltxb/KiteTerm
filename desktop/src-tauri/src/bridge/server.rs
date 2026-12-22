@@ -1676,7 +1676,7 @@ mod tests {
                 user: Some("deploy".into()),
                 group_id: Some(g.id),
                 tags: Some(vec!["nginx".into()]),
-                key_id: Some("k_secret_key_id".into()),
+                key_id: Some("k_secret_key_id".into()), vault_item_id: None,
             })
             .unwrap();
         let bk = db
@@ -1688,7 +1688,7 @@ mod tests {
                 user: Some("root".into()),
                 group_id: None,
                 tags: Some(vec!["db".into()]),
-                key_id: None,
+                key_id: None, vault_item_id: None,
             })
             .unwrap();
         (web, bk, default_group)

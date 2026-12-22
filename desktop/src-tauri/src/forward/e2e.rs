@@ -59,7 +59,7 @@ async fn connect_full(
         user: "tester".into(),
         group_id: String::new(),
         tags: vec![],
-        key_id: None,
+        key_id: None, vault_item_id: None,
         last_connected_at: None,
         latency_ms: None,
         space: crate::models::personal_space(),
@@ -67,7 +67,7 @@ async fn connect_full(
     db.upsert_host_raw(&host).unwrap();
 
     let (handle, _, _, r_targets) =
-        crate::ssh::connect_host_full(db, &vault, &host.id, Some("pw"))
+        crate::ssh::connect_host_full(db, &vault, &host.id, Some("pw"), crate::nodewarden::ConnectOrigin::Interactive)
             .await
             .expect("应能连上测试 SSH 服务端");
     (handle, r_targets)
@@ -484,7 +484,7 @@ fn password_host(name: &str, ssh_port: u16) -> (Arc<Db>, Arc<Vault>, String) {
         user: "tester".into(),
         group_id: String::new(),
         tags: vec![],
-        key_id: None,
+        key_id: None, vault_item_id: None,
         last_connected_at: None,
         latency_ms: None,
         space: crate::models::personal_space(),

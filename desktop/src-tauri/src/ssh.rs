@@ -16,6 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::db::Db;
+use crate::nodewarden::{ConnectOrigin, Credential, NodeWarden};
 use crate::error::{AppError, Result};
 use crate::models::{AppSettings, SessionInfo, TermData, TransferJob};
 use crate::recorder::Recorder;
@@ -263,9 +264,50 @@ pub async fn connect_host(
     vault: &Vault,
     host_id: &str,
     password: Option<&str>,
+    origin: ConnectOrigin,
 ) -> Result<(Arc<Handle<ClientHandler>>, crate::models::Host, u32)> {
-    let (handle, host, latency, _) = connect_host_full(db, vault, host_id, password).await?;
+    let (handle, host, latency, _) = connect_host_full(db, vault, host_id, password, origin).await?;
     Ok((handle, host, latency))
+}
+
+/// 认证方案:NodeWarden 凭据优先;没绑定条目时走原来的 key_id / 密码路径
+#[derive(Debug, PartialEq)]
+pub(crate) enum AuthPlan<'a> {
+    Password { user: String, password: &'a str },
+    PublicKey { user: String, pem: &'a str },
+    Legacy,
+}
+
+/// 用户名:主机配置优先,主机没填才用登录条目里的用户名
+pub(crate) fn auth_plan<'a>(host: &crate::models::Host, cred: Option<&'a Credential>) -> AuthPlan<'a> {
+    match cred {
+        None => AuthPlan::Legacy,
+        Some(Credential::Password { username, password }) => {
+            let user = if host.user.is_empty() { username.clone().unwrap_or_default() } else { host.user.clone() };
+            AuthPlan::Password { user, password: password.as_str() }
+        }
+        Some(Credential::PrivateKey { pem }) => AuthPlan::PublicKey { user: host.user.clone(), pem: pem.as_str() },
+    }
+}
+
+/// NodeWarden 里的私钥:带口令的无法无人值守使用,直接拒绝
+pub(crate) fn parse_vault_key(pem: &str) -> Result<russh::keys::PrivateKey> {
+    let key = vault::parse_private(pem)?;
+    if key.is_encrypted() {
+        return Err(AppError("不支持带口令的私钥,请在 NodeWarden 中改存无口令的私钥".into()));
+    }
+    Ok(key)
+}
+
+/// 绑定了条目的主机实时取凭据;未绑定返回 None
+async fn fetch_vault_credential(
+    host: &crate::models::Host,
+    origin: ConnectOrigin,
+    nw: Option<Arc<NodeWarden>>,
+) -> Result<Option<Credential>> {
+    let Some(item_id) = host.vault_item_id.as_deref() else { return Ok(None) };
+    let nw = nw.ok_or_else(|| AppError("NODEWARDEN_NOT_CONFIGURED: 尚未登录 NodeWarden".into()))?;
+    nw.credential_for(item_id, origin).await.map(Some)
 }
 
 /// 完整版:额外返回 R 转发登记表(forward 模块用)
@@ -274,8 +316,22 @@ pub async fn connect_host_full(
     vault: &Vault,
     host_id: &str,
     password: Option<&str>,
+    origin: ConnectOrigin,
+) -> Result<(Arc<Handle<ClientHandler>>, crate::models::Host, u32, RForwardMap)> {
+    connect_host_full_with(db, vault, host_id, password, origin, crate::nodewarden::handle()).await
+}
+
+pub(crate) async fn connect_host_full_with(
+    db: Arc<Db>,
+    vault: &Vault,
+    host_id: &str,
+    password: Option<&str>,
+    origin: ConnectOrigin,
+    nw: Option<Arc<NodeWarden>>,
 ) -> Result<(Arc<Handle<ClientHandler>>, crate::models::Host, u32, RForwardMap)> {
     let host = db.get_host(host_id)?;
+    // 先取凭据再连:上锁时快速失败,不产生任何网络动作
+    let cred = fetch_vault_credential(&host, origin, nw).await?;
 
     let config = Arc::new(client::Config {
         keepalive_interval: Some(Duration::from_secs(15)),
@@ -311,8 +367,25 @@ pub async fn connect_host_full(
     };
     let latency = t0.elapsed().as_millis() as u32;
 
-    // 认证:优先密钥,其次密码
-    let auth = if let Some(key_id) = host.key_id.clone() {
+    // 认证:NodeWarden 条目 → 本地密钥 → 密码
+    let plan = auth_plan(&host, cred.as_ref());
+    let auth = if let AuthPlan::Password { user, password } = &plan {
+        handle
+            .authenticate_password(user.clone(), *password)
+            .await
+            .map_err(|e| AppError(format!("认证失败: {e}")))?
+    } else if let AuthPlan::PublicKey { user, pem } = &plan {
+        let key = parse_vault_key(pem)?;
+        let rsa_hash = handle
+            .best_supported_rsa_hash()
+            .await
+            .map_err(|e| AppError(format!("协商失败: {e}")))?
+            .flatten();
+        handle
+            .authenticate_publickey(user.clone(), PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash))
+            .await
+            .map_err(|e| AppError(format!("认证失败: {e}")))?
+    } else if let Some(key_id) = host.key_id.clone() {
         let pem = String::from_utf8(vault.decrypt(&db.get_key_private_enc(&key_id)?)?)
             .map_err(|_| AppError("私钥解码失败".into()))?;
         let key = vault::parse_private(&pem)?;
@@ -339,12 +412,17 @@ pub async fn connect_host_full(
             host.name
         )));
     };
+    let (auth_user, hint) = match &plan {
+        AuthPlan::Password { user, .. } => (user.clone(), "NodeWarden 条目中的密码是否正确"),
+        AuthPlan::PublicKey { user, .. } => (user.clone(), "NodeWarden 条目中的公钥是否已部署到服务器"),
+        AuthPlan::Legacy if host.key_id.is_some() => (host.user.clone(), "公钥是否已部署到服务器"),
+        AuthPlan::Legacy => (host.user.clone(), "密码是否正确"),
+    };
+    // 认证结束即丢弃凭据(Zeroizing 释放时清零)
+    drop(plan);
+    drop(cred);
     if !auth.success() {
-        return Err(AppError(format!(
-            "认证被拒绝(user={}):请检查{}",
-            host.user,
-            if host.key_id.is_some() { "公钥是否已部署到服务器" } else { "密码是否正确" }
-        )));
+        return Err(AppError(format!("认证被拒绝(user={auth_user}):请检查{hint}")));
     }
     db.touch_host_connected(host_id)?;
     Ok((Arc::new(handle), host, latency, r_targets))
@@ -380,7 +458,7 @@ pub async fn open_shell_session(
     host_id: &str,
     password: Option<String>,
 ) -> Result<SessionInfo> {
-    let (handle, host, latency) = connect_host(db.clone(), &vault, host_id, password.as_deref()).await?;
+    let (handle, host, latency) = connect_host(db.clone(), &vault, host_id, password.as_deref(), ConnectOrigin::Interactive).await?;
 
     let id = uuid::Uuid::new_v4().to_string();
     let (cols, rows) = (120u16, 32u16);
@@ -672,7 +750,7 @@ async fn run_session(
             if let Backoff::Closed = backoff_wait(Duration::from_secs(*delay), &mut ctl_rx).await {
                 break;
             }
-            match connect_host(db.clone(), &vault, &host_id, password.as_deref()).await {
+            match connect_host(db.clone(), &vault, &host_id, password.as_deref(), ConnectOrigin::Background).await {
                 Ok((new_handle, _, latency)) => {
                     let (cols, rows) = manager
                         .list()
@@ -1354,6 +1432,101 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
     use tokio::sync::mpsc;
+
+    mod vault_auth {
+        use super::super::{auth_plan, connect_host_full_with, parse_vault_key, AuthPlan};
+        use crate::db::Db;
+        use crate::error::Result;
+        use crate::models::Host;
+        use crate::nodewarden::{ConnectOrigin, Credential, NodeWarden};
+        use crate::vault::Vault;
+        use std::sync::Arc;
+        use std::time::Instant;
+        use zeroize::Zeroizing;
+
+        fn host(user: &str, key: Option<&str>, item: Option<&str>) -> Host {
+            Host {
+                id: "h1".into(), name: "web".into(), addr: "127.0.0.1".into(), port: 22,
+                user: user.into(), group_id: String::new(), tags: vec![],
+                key_id: key.map(Into::into), vault_item_id: item.map(Into::into),
+                last_connected_at: None, latency_ms: None, space: "personal".into(),
+            }
+        }
+
+        fn pw(user: Option<&str>) -> Credential {
+            Credential::Password { username: user.map(Into::into), password: Zeroizing::new("s3cret".into()) }
+        }
+
+        #[test]
+        fn vault_password_uses_host_user_first() {
+            let c = pw(Some("item-user"));
+            let h = host("root", None, Some("i"));
+            assert_eq!(auth_plan(&h, Some(&c)), AuthPlan::Password { user: "root".into(), password: "s3cret" });
+        }
+
+        #[test]
+        fn vault_password_falls_back_to_item_username() {
+            let c = pw(Some("item-user"));
+            let h = host("", None, Some("i"));
+            assert_eq!(auth_plan(&h, Some(&c)), AuthPlan::Password { user: "item-user".into(), password: "s3cret" });
+        }
+
+        #[test]
+        fn vault_key_uses_publickey() {
+            let c = Credential::PrivateKey { pem: Zeroizing::new("PEM".into()) };
+            let h = host("deploy", None, Some("i"));
+            assert_eq!(auth_plan(&h, Some(&c)), AuthPlan::PublicKey { user: "deploy".into(), pem: "PEM" });
+        }
+
+        #[test]
+        fn no_vault_item_keeps_old_path() {
+            assert_eq!(auth_plan(&host("root", Some("k1"), None), None), AuthPlan::Legacy);
+            assert_eq!(auth_plan(&host("root", None, None), None), AuthPlan::Legacy);
+        }
+
+        #[test]
+        fn encrypted_private_key_rejected() {
+            // ssh-keygen -t ed25519 -N passphrase 生成的测试夹具
+            const ENC: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABCPlNqlmK\n9NTQVDjiZc+3COAAAAIAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIJ44vK6vgY4kpiYk\nAoW540zU6lVt0Lw/DcyHfTaBRzU0AAAAkBp2Qjio41EothK8wrgsaPg3VBUsckaKYjixsa\ncxGkfFyrIBqIus0501zdVrnBDAJlaDlBTqL1FAUUSwLBE+/+7KuYA4Y9OdV03l0ryzzoPp\nnDnXWOtaVqfVVoAXKaTGhqLJ+Qm3YoNsEYzj4rC9leKc43ODB4hsJhWoX1/YvROgkeuF3A\nq1nC6gLAboRXbJqw==\n-----END OPENSSH PRIVATE KEY-----\n";
+            let e = parse_vault_key(ENC).unwrap_err();
+            assert!(e.to_string().contains("不支持带口令的私钥"), "{e}");
+            let plain = crate::vault::generate("ed25519", "t").unwrap().private_pem;
+            assert!(parse_vault_key(&plain).is_ok());
+        }
+
+        #[tokio::test]
+        async fn locked_vault_host_returns_marker() {
+            std::env::set_var("KITE_NO_KEYCHAIN", "1");
+            let dir = std::env::temp_dir().join(format!("kite-ssh-nw-locked-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = Arc::new(Db::open(dir.clone()).unwrap());
+            let vault = Arc::new(Vault::with_device_key(&[9u8; 32], &dir));
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut h = host("root", None, Some("item-1"));
+            h.port = listener.local_addr().unwrap().port();
+            db.upsert_host_raw(&h).unwrap();
+            let factory = Arc::new(|_: &str| -> Result<Arc<dyn crate::nodewarden::client::Api>> {
+                Err(crate::error::AppError("offline".into()))
+            });
+            let nw = Arc::new(NodeWarden::new(db.clone(), vault.clone(), factory, Arc::new(Instant::now)));
+            for origin in [ConnectOrigin::Interactive, ConnectOrigin::Background] {
+                let e = connect_host_full_with(db.clone(), &vault, "h1", None, origin, Some(nw.clone()))
+                    .await
+                    .err()
+                    .expect("上锁时应失败");
+                assert!(e.to_string().starts_with("NODEWARDEN_LOCKED:"), "{e}");
+            }
+            assert!(listener.accept().is_err(), "取凭据失败前不能发起 TCP 连接");
+            let e = connect_host_full_with(db.clone(), &vault, "h1", None, ConnectOrigin::Interactive, None)
+                .await
+                .err()
+                .unwrap();
+            assert!(e.to_string().starts_with("NODEWARDEN_NOT_CONFIGURED:"), "{e}");
+            assert!(listener.accept().is_err());
+        }
+    }
 
     /// 用户敲 exit 让远端 shell 正常退出,必须当场结束会话。
     /// 早先把 ExitStatus 和「连接断了」归成一类,结果用户一 exit 就被自动重连拽回去,退不掉。

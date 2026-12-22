@@ -119,7 +119,7 @@ pub(crate) fn remote_host_connector(
             let (db, vault, host_id, password) = (db.clone(), vault.clone(), host_id.clone(), password.clone());
             Box::pin(async move {
                 let pw = password.as_ref().as_ref().map(|p| p.as_str());
-                let (handle, _, _, r_targets) = ssh::connect_host_full(db, &vault, &host_id, pw).await?;
+                let (handle, _, _, r_targets) = ssh::connect_host_full(db, &vault, &host_id, pw, crate::nodewarden::ConnectOrigin::Background).await?;
                 Ok((handle, r_targets))
             })
         }),
@@ -174,7 +174,7 @@ async fn handle_for_host(
     if let Some(h) = existing {
         return Ok(h);
     }
-    let (h, _, _) = ssh::connect_host(db.clone(), vault, host_id, password).await?;
+    let (h, _, _) = ssh::connect_host(db.clone(), vault, host_id, password, crate::nodewarden::ConnectOrigin::Background).await?;
     Ok(h)
 }
 

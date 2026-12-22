@@ -54,7 +54,7 @@ fn main() {
             user: Some(whoami::username()),
             group_id: None,
             tags: Some(vec!["本机".into(), "测试".into()]),
-            key_id: Some(key_id.clone()),
+            key_id: Some(key_id.clone()), vault_item_id: None,
         })
         .expect("save host");
     }

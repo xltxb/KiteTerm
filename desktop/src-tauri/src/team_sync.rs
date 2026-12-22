@@ -49,6 +49,16 @@ fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
+/// 仅个人空间有意义的字段(NodeWarden 绑定)不进团队流,出入两端都剥掉
+fn strip_team_only(wire: &mut WireOp) {
+    if wire.entity != "host" {
+        return;
+    }
+    if let Some(h) = wire.payload.as_mut().and_then(|p| p.get_mut("host")).and_then(|v| v.as_object_mut()) {
+        h.remove("vaultItemId");
+    }
+}
+
 pub fn space_id(tid: &str) -> String {
     format!("team:{tid}")
 }
@@ -885,7 +895,8 @@ pub async fn sync_team(
     if mine.role != Role::Readonly {
         for row in db.oplog_after_in(&space, pushed)? {
             if allowed(&row.entity) {
-                let wire = to_wire(vault, &device, &row)?;
+                let mut wire = to_wire(vault, &device, &row)?;
+                strip_team_only(&mut wire);
                 let path = oplog_path(tid, me.uid, &device, row.seq);
                 let blob = team_seal(&key, ver, &serde_json::to_vec(&wire)?, &path)?;
                 store
@@ -908,7 +919,9 @@ pub async fn sync_team(
             return Ok(());
         }
         if db.version_accept_remote_in(&space, &wire.entity, &wire.entity_id, wire.lamport, &wire.device_id, &wire.op)? {
-            apply_wire_in(db, vault, wire, &space)?;
+            let mut wire = wire.clone();
+            strip_team_only(&mut wire);
+            apply_wire_in(db, vault, &wire, &space)?;
         }
         Ok(())
     };
@@ -1162,6 +1175,23 @@ mod tests {
     use crate::sync_store::MemStore;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn team_payload_strips_vault_item_id() {
+        let mut wire = WireOp {
+            entity: "host".into(),
+            entity_id: "h1".into(),
+            op: "put".into(),
+            payload: Some(serde_json::json!({"host":{"id":"h1","vaultItemId":"item-1","keyId":null},"groupName":"g"})),
+            lamport: 1,
+            device_id: "d".into(),
+            created_at: "x".into(),
+        };
+        strip_team_only(&mut wire);
+        let host = &wire.payload.as_ref().unwrap()["host"];
+        assert!(host.get("vaultItemId").is_none(), "团队 payload 不能带 NodeWarden 绑定");
+        assert_eq!(host["id"], "h1");
+    }
 
     // ---- 假平台:内存成员表,按调用者区分 ----
 

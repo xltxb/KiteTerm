@@ -19,6 +19,9 @@ pub struct Host {
     pub group_id: String,
     pub tags: Vec<String>,
     pub key_id: Option<String>,
+    /// 绑定的 NodeWarden 条目;仅个人空间,不进团队 payload
+    #[serde(default)]
+    pub vault_item_id: Option<String>,
     pub last_connected_at: Option<String>,
     pub latency_ms: Option<u32>,
     /// 所属空间:`personal` 或 `team:{tid}`。不进同步 payload(由所在流决定)
@@ -41,6 +44,8 @@ pub struct HostInput {
     pub group_id: Option<String>,
     pub tags: Option<Vec<String>>,
     pub key_id: Option<String>,
+    #[serde(default)]
+    pub vault_item_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

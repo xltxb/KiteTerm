@@ -27,7 +27,7 @@ async fn main() {
         .find(|h| h.name == "local-test")
         .expect("先运行 seed 示例");
 
-    match ssh::connect_host(db.clone(), &vault, &host.id, None).await {
+    match ssh::connect_host(db.clone(), &vault, &host.id, None, kite_term_lib::nodewarden::ConnectOrigin::Interactive).await {
         Ok((handle, host, latency)) => {
             println!("connected {}@{}:{} latency={}ms", host.user, host.addr, host.port, latency);
             let out = ssh::exec_capture(&handle, "uname -a && echo KITE_OK")
