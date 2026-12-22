@@ -82,7 +82,7 @@ struct Inner {
 }
 
 type PendingCb = Arc<dyn Fn(usize) + Send + Sync>;
-type ApiFactory = Arc<dyn Fn(&str) -> Result<Arc<dyn Api>> + Send + Sync>;
+pub type ApiFactory = Arc<dyn Fn(&str) -> Result<Arc<dyn Api>> + Send + Sync>;
 type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 pub struct NodeWarden {

@@ -8,6 +8,7 @@ use tauri::{AppHandle, Emitter, State};
 use zeroize::Zeroizing;
 
 use super::client::{Api, HttpApi};
+use super::state::ApiFactory;
 use super::{ItemSummary, NodeWarden, Status};
 use crate::commands::AppState;
 use crate::error::{AppError, Result};
@@ -28,7 +29,7 @@ fn require() -> Result<Arc<NodeWarden>> {
 
 /// 在 `setup` 中调用:安装全局实例、接线 pending 事件、启动 60s 空闲上锁检查。
 pub fn init(app: &AppHandle, db: Arc<crate::db::Db>, vault: Arc<crate::vault::Vault>) {
-    let factory: Arc<dyn Fn(&str) -> Result<Arc<dyn Api>> + Send + Sync> =
+    let factory: ApiFactory =
         Arc::new(|url: &str| Ok(Arc::new(HttpApi::new(url)?) as Arc<dyn Api>));
     let clock: Arc<dyn Fn() -> Instant + Send + Sync> = Arc::new(Instant::now);
     let nw = Arc::new(NodeWarden::new(db, vault, factory, clock));
