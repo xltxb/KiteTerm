@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { WebglAddon } from "@xterm/addon-webgl";
-import { getTerminal } from "@/stores/session";
+import { getTerminal, setHighlightEnabled } from "@/stores/session";
 import { useUiStore } from "@/stores/ui";
 import { ensureAddons, getAddons } from "./xterm";
 import { pinchFontSize } from "@/lib/mobileKeys";
@@ -82,6 +82,11 @@ export function XtermPane({ sessionId }: { sessionId: string }) {
     term.options.cursorBlink = settings.cursorBlink;
     getAddons(term)?.fit.fit();
   }, [sessionId, settings.terminalFontSize, settings.cursorBlink]);
+
+  // 「输出高亮」开关对所有会话生效,由 session store 统一重画
+  useEffect(() => {
+    setHighlightEnabled(settings.outputHighlight);
+  }, [settings.outputHighlight]);
 
   return <div ref={ref} className="vterm term-canvas" />;
 }

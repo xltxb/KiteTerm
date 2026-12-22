@@ -316,6 +316,9 @@ pub struct AppSettings {
     /// 终端里直接输入白话时,自动转交 AI 生成命令
     #[serde(default = "default_true")]
     pub natural_language_input: bool,
+    /// 终端输出高亮:给无颜色的提示符、标签、IP、数字叠色
+    #[serde(default = "default_true")]
+    pub output_highlight: bool,
     /// zmodem 下载目录;为空时取系统 Downloads
     #[serde(default)]
     pub download_dir: String,
@@ -336,6 +339,7 @@ impl Default for AppSettings {
             auto_reconnect: true,
             confirm_on_quit: false,
             natural_language_input: true,
+            output_highlight: true,
             download_dir: String::new(),
         }
     }
