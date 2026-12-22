@@ -292,6 +292,18 @@ export interface KiteIpc {
   /** AI 分步执行:起任务前确认远端登录 shell 是 POSIX 系,不是就 reject */
   agentCheckShell(sessionId: string): Promise<void>;
 
+  // ---- NodeWarden 凭据源 ----
+  nodewardenStatus(): Promise<import("@/types").NodeWardenStatus>;
+  nodewardenLogin(serverUrl: string, email: string, password: string, totp?: string): Promise<import("@/types").NodeWardenStatus>;
+  nodewardenUnlock(password: string): Promise<import("@/types").NodeWardenStatus>;
+  nodewardenLock(): Promise<void>;
+  nodewardenLogout(): Promise<void>;
+  nodewardenListItems(query: string): Promise<import("@/types").VaultItem[]>;
+  /** 因保险库锁定而挂起的后台连接数变化 */
+  onNodewardenPending(cb: (count: number) => void): Unsubscribe;
+  onNodewardenLocked(cb: () => void): Unsubscribe;
+  onNodewardenUnlocked(cb: () => void): Unsubscribe;
+
   // ---- 会话恢复 / 退出 ----
   restoreTargets(): Promise<string[]>;
   appQuit(): Promise<void>;
