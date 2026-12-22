@@ -1593,7 +1593,8 @@ impl Db {
              ON CONFLICT(id) DO UPDATE SET name=?2, addr=?3, port=?4, user=?5, group_id=?6, tags=?7, key_id=?8, vault_item_id=?11",
             params![
                 h.id, h.name, h.addr, h.port as i64, h.user, h.group_id,
-                serde_json::to_string(&h.tags).unwrap(), h.key_id, h.last_connected_at, now(), h.vault_item_id
+                serde_json::to_string(&h.tags).unwrap(), h.key_id, h.last_connected_at, now(),
+                h.vault_item_id.as_deref().filter(|v| !v.is_empty())
             ],
         )?;
         Ok(())
@@ -2267,6 +2268,9 @@ mod team_space_tests {
         db.upsert_host_raw(&h).unwrap();
         assert_eq!(db.get_host(&h.id).unwrap().vault_item_id.as_deref(), Some("item-9"));
         h.vault_item_id = None;
+        db.upsert_host_raw(&h).unwrap();
+        assert_eq!(db.get_host(&h.id).unwrap().vault_item_id, None);
+        h.vault_item_id = Some(String::new());
         db.upsert_host_raw(&h).unwrap();
         assert_eq!(db.get_host(&h.id).unwrap().vault_item_id, None);
     }

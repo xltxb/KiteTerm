@@ -449,4 +449,46 @@ mod tests {
         assert_eq!(events.lock().unwrap().last(), Some(&serde_json::json!({ "count": 0 })));
         assert_eq!(events.lock().unwrap().len(), 4);
     }
+
+    #[tokio::test]
+    async fn invalid_grant_logout_notifies() {
+        let e = env("logout_notify", 30);
+        e.nw.login("https://nw.example", EMAIL, MASTER, None).await.unwrap();
+        let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let f = fired.clone();
+        e.nw.set_on_logout(Box::new(move || {
+            f.fetch_add(1, Ordering::SeqCst);
+        }));
+        e.api.refresh_fail.store(true, Ordering::SeqCst);
+        assert!(e.nw.credential_for("c1", ConnectOrigin::Interactive).await.is_err());
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn logout_clears_pending_and_notifies() {
+        let e = logged_in("logout_pending").await;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev = events.clone();
+        e.nw.set_on_pending(Box::new(move |n| ev.lock().unwrap().push(n)));
+        e.nw.lock().await;
+        assert!(e.nw.credential_for("a", ConnectOrigin::Background).await.is_err());
+        e.nw.logout().await;
+        assert_eq!(e.nw.pending_count(), 0);
+        assert_eq!(*events.lock().unwrap(), vec![1, 0]);
+    }
+
+    #[tokio::test]
+    async fn drop_pending_removes_item_and_notifies() {
+        let e = logged_in("drop_pending").await;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev = events.clone();
+        e.nw.set_on_pending(Box::new(move |n| ev.lock().unwrap().push(n)));
+        e.nw.lock().await;
+        assert!(e.nw.credential_for("a", ConnectOrigin::Background).await.is_err());
+        assert!(e.nw.credential_for("b", ConnectOrigin::Background).await.is_err());
+        e.nw.drop_pending("a");
+        e.nw.drop_pending("zzz"); // 不存在:不通知
+        assert_eq!(e.nw.pending_count(), 1);
+        assert_eq!(*events.lock().unwrap(), vec![1, 2, 1]);
+    }
 }

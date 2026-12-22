@@ -82,6 +82,7 @@ struct Inner {
 }
 
 type PendingCb = Arc<dyn Fn(usize) + Send + Sync>;
+type LogoutCb = Arc<dyn Fn() + Send + Sync>;
 pub type ApiFactory = Arc<dyn Fn(&str) -> Result<Arc<dyn Api>> + Send + Sync>;
 type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
@@ -92,6 +93,8 @@ pub struct NodeWarden {
     clock: Clock,
     inner: Mutex<Inner>,
     on_pending: Mutex<Option<PendingCb>>,
+    /// 登录失效被动登出(refresh token 作废)时通知 UI
+    on_logout: Mutex<Option<LogoutCb>>,
     /// 串行化 Refresh grant(refresh token 可能轮换,并发续期会互相作废)
     refresh_gate: tokio::sync::Mutex<()>,
 }
@@ -118,12 +121,35 @@ impl NodeWarden {
             clock,
             inner: Mutex::new(Inner { session: None, gen: 0, last_used: now, pending: HashSet::new() }),
             on_pending: Mutex::new(None),
+            on_logout: Mutex::new(None),
             refresh_gate: tokio::sync::Mutex::new(()),
         }
     }
 
     pub fn set_on_pending(&self, f: Box<dyn Fn(usize) + Send + Sync>) {
         *self.on_pending.lock().unwrap() = Some(Arc::from(f));
+    }
+
+    pub fn set_on_logout(&self, f: Box<dyn Fn() + Send + Sync>) {
+        *self.on_logout.lock().unwrap() = Some(Arc::from(f));
+    }
+
+    fn notify_logout(&self) {
+        let cb = self.on_logout.lock().unwrap().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    /// 某后台等待者已放弃(例如会话被关闭):移出 pending 并通知新计数
+    pub fn drop_pending(&self, item_id: &str) {
+        let n = {
+            let mut g = self.inner.lock().unwrap();
+            g.pending.remove(item_id).then(|| g.pending.len())
+        };
+        if let Some(n) = n {
+            self.notify_pending(n);
+        }
     }
 
     fn notify_pending(&self, n: usize) {
@@ -185,6 +211,7 @@ impl NodeWarden {
                         }
                         _ => {
                             self.logout().await;
+                            self.notify_logout();
                             return Err(AppError(EXPIRED_MSG.into()));
                         }
                     }
@@ -293,6 +320,15 @@ impl NodeWarden {
         self.lock().await;
         for k in [KV_REFRESH, KV_URL, KV_EMAIL, KV_DEVICE] {
             let _ = self.db.kv_del(k);
+        }
+        let had_pending = {
+            let mut g = self.inner.lock().unwrap();
+            let had = !g.pending.is_empty();
+            g.pending.clear();
+            had
+        };
+        if had_pending {
+            self.notify_pending(0);
         }
     }
 

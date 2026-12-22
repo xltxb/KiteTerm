@@ -196,6 +196,35 @@ pub(crate) async fn backoff_wait(delay: Duration, ctl_rx: &mut mpsc::UnboundedRe
     }
 }
 
+/// 后台重连失败的处置
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReconnectFailure {
+    /// NodeWarden 上锁 / 未登录:不消耗重试次数,静候解锁
+    VaultLocked,
+    /// 其他错误:按退避计划重试
+    Retry,
+}
+
+pub(crate) fn reconnect_failure(err: &str) -> ReconnectFailure {
+    if err.starts_with("NODEWARDEN_LOCKED:") || err.starts_with("NODEWARDEN_NOT_CONFIGURED:") {
+        ReconnectFailure::VaultLocked
+    } else {
+        ReconnectFailure::Retry
+    }
+}
+
+/// NodeWarden 已上锁时的等待:无超时,只等解锁后的 `ReconnectNow` 或关闭。
+/// 敲键、尺寸变化等一律忽略 —— 未解锁前重试只会再次失败。
+pub(crate) async fn locked_wait(ctl_rx: &mut mpsc::UnboundedReceiver<Ctl>) -> Backoff {
+    loop {
+        match ctl_rx.recv().await {
+            Some(Ctl::Close) | None => return Backoff::Closed,
+            Some(Ctl::ReconnectNow) => return Backoff::Now,
+            Some(_) => {}
+        }
+    }
+}
+
 pub struct SessionEntry {
     pub info: SessionInfo,
     pub ctl: mpsc::UnboundedSender<Ctl>,
@@ -744,12 +773,21 @@ async fn run_session(
         }
 
         let mut reconnected = false;
-        for (attempt, delay) in [1u64, 2, 4, 8, 8].iter().enumerate() {
-            emit_line(&app, &id, &format!("连接断开,{delay}s 后重连(第 {}/5 次)…", attempt + 1));
-            // 等待期间用户可关闭标签中止重连;回前台 / 网络切换可打断等待立即重连
-            if let Backoff::Closed = backoff_wait(Duration::from_secs(*delay), &mut ctl_rx).await {
-                break;
+        const DELAYS: [u64; 5] = [1, 2, 4, 8, 8];
+        let mut attempt = 0usize;
+        // 上锁等待之后跳过退避,直接重试
+        let mut skip_wait = false;
+        let mut locked_notified = false;
+        while attempt < DELAYS.len() {
+            let delay = DELAYS[attempt];
+            if !skip_wait {
+                emit_line(&app, &id, &format!("连接断开,{delay}s 后重连(第 {}/5 次)…", attempt + 1));
+                // 等待期间用户可关闭标签中止重连;回前台 / 网络切换可打断等待立即重连
+                if let Backoff::Closed = backoff_wait(Duration::from_secs(delay), &mut ctl_rx).await {
+                    break;
+                }
             }
+            skip_wait = false;
             match connect_host(db.clone(), &vault, &host_id, password.as_deref(), ConnectOrigin::Background).await {
                 Ok((new_handle, _, latency)) => {
                     let (cols, rows) = manager
@@ -775,8 +813,27 @@ async fn run_session(
                         Err(e) => emit_line(&app, &id, &format!("重连失败: {e}")),
                     }
                 }
+                Err(e) if reconnect_failure(&e.0) == ReconnectFailure::VaultLocked => {
+                    // 静默等待解锁:只提示一次,不消耗重试次数,状态保持 connecting
+                    if !locked_notified {
+                        emit_line(&app, &id, "NodeWarden 已上锁,解锁后自动重连…");
+                        locked_notified = true;
+                    }
+                    if let Backoff::Closed = locked_wait(&mut ctl_rx).await {
+                        // 不再等了:撤掉本会话登记的 pending
+                        if let (Some(nw), Ok(h)) = (crate::nodewarden::handle(), db.get_host(&host_id)) {
+                            if let Some(item) = h.vault_item_id.as_deref() {
+                                nw.drop_pending(item);
+                            }
+                        }
+                        break;
+                    }
+                    skip_wait = true;
+                    continue;
+                }
                 Err(e) => emit_line(&app, &id, &format!("重连失败: {e}")),
             }
+            attempt += 1;
         }
         if reconnected {
             continue 'outer;
@@ -1426,7 +1483,7 @@ mod agent_e2e;
 #[cfg(test)]
 mod tests {
     use super::{
-        await_receive_dir, backoff_wait, should_reconnect, Backoff, RECONNECTED_LINE, split_droppable, transfer_done_line, Ctl, DirChoice,
+        await_receive_dir, backoff_wait, locked_wait, reconnect_failure, ReconnectFailure, should_reconnect, Backoff, RECONNECTED_LINE, split_droppable, transfer_done_line, Ctl, DirChoice,
         PendingDrop, PwdProbe, SessionEnd, DROP_PENDING_TTL, DROP_RZ_COMMAND, PWD_PROBE_CAP,
     };
     use std::path::{Path, PathBuf};
@@ -1658,6 +1715,32 @@ mod tests {
         let (tx2, mut rx2) = mpsc::unbounded_channel::<Ctl>();
         drop(tx2);
         assert!(matches!(backoff_wait(Duration::from_secs(8), &mut rx2).await, Backoff::Closed));
+    }
+
+    #[test]
+    fn reconnect_failure_locked_waits_without_consuming_attempt() {
+        assert_eq!(reconnect_failure("NODEWARDEN_LOCKED: NodeWarden 已上锁,请先解锁"), ReconnectFailure::VaultLocked);
+        assert_eq!(reconnect_failure("NODEWARDEN_NOT_CONFIGURED: 尚未登录 NodeWarden"), ReconnectFailure::VaultLocked);
+        assert_eq!(reconnect_failure("连接 1.2.3.4:22 失败: refused"), ReconnectFailure::Retry);
+    }
+
+    #[tokio::test]
+    async fn locked_wait_has_no_timeout_and_resumes_on_reconnect_now() {
+        // 上锁等待没有超时;敲键 / 尺寸变化不打断(重试只会再次失败),只有 ReconnectNow / Close 能结束它
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(Ctl::Data(b"x".to_vec())).unwrap();
+        tx.send(Ctl::Resize(80, 24)).unwrap();
+        let mut waiter = Box::pin(locked_wait(&mut rx));
+        assert!(tokio::time::timeout(Duration::from_millis(300), &mut waiter).await.is_err(), "上锁期间不应自行退出");
+        tx.send(Ctl::ReconnectNow).unwrap();
+        assert!(matches!(waiter.await, Backoff::Now));
+    }
+
+    #[tokio::test]
+    async fn locked_wait_close_aborts() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(Ctl::Close).unwrap();
+        assert!(matches!(locked_wait(&mut rx).await, Backoff::Closed));
     }
 
     #[tokio::test]

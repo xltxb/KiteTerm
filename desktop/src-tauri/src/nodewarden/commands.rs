@@ -37,6 +37,11 @@ pub fn init(app: &AppHandle, db: Arc<crate::db::Db>, vault: Arc<crate::vault::Va
     nw.set_on_pending(Box::new(move |n| {
         let _ = a.emit(EV_PENDING, pending_payload(n));
     }));
+    // refresh token 失效被动登出:告知前端刷新状态(configured=false)
+    let a = app.clone();
+    nw.set_on_logout(Box::new(move || {
+        let _ = a.emit(EV_LOCKED, ());
+    }));
     super::install(nw.clone());
     let a = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -50,9 +55,17 @@ pub fn init(app: &AppHandle, db: Arc<crate::db::Db>, vault: Arc<crate::vault::Va
     });
 }
 
-/// 解锁后让处于重连等待的 SSH 会话立即重试(其余状态忽略)。
-/// 注意:forward 的重连没有打断机制,会在下一次自然重试时成功。
-fn kick_reconnecting(state: &AppState) {
+/// 解锁后让处于重连等待的 SSH 会话立即重试(其余状态忽略),
+/// 并恢复启动时因上锁暂缓的转发规则。
+/// 注意:已在运行的 forward 的重连没有打断机制,会在下一次自然重试时成功。
+fn kick_reconnecting(app: &AppHandle, state: &AppState) {
+    crate::forward::spawn_restore_deferred(
+        app.clone(),
+        state.db.clone(),
+        state.vault.clone(),
+        state.sessions.clone(),
+        state.forwards.clone(),
+    );
     for s in state.sessions.list() {
         if s.kind == "ssh" && s.state == "connecting" {
             let _ = ssh::send_ctl(&state.sessions, &s.id, ssh::Ctl::ReconnectNow);
@@ -77,7 +90,7 @@ pub async fn nodewarden_login(
     let password = Zeroizing::new(password);
     let st = require()?.login(&server_url, &email, &password, totp.as_deref()).await?;
     let _ = app.emit(EV_UNLOCKED, ());
-    kick_reconnecting(&state);
+    kick_reconnecting(&app, &state);
     Ok(st)
 }
 
@@ -86,7 +99,7 @@ pub async fn nodewarden_unlock(app: AppHandle, state: State<'_, AppState>, passw
     let password = Zeroizing::new(password);
     let st = require()?.unlock(&password).await?;
     let _ = app.emit(EV_UNLOCKED, ());
-    kick_reconnecting(&state);
+    kick_reconnecting(&app, &state);
     Ok(st)
 }
 
