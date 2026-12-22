@@ -334,6 +334,8 @@ export interface AppSettings {
   confirmOnQuit: boolean;
   /** 终端里直接输入白话时,自动转交 AI 生成命令 */
   naturalLanguageInput: boolean;
+  /** 终端输出高亮:给无颜色的提示符、标签、IP、数字叠色 */
+  outputHighlight: boolean;
   /** zmodem 下载目录;为空时取系统 Downloads */
   downloadDir: string;
 }
@@ -347,6 +349,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoReconnect: true,
   confirmOnQuit: false,
   naturalLanguageInput: true,
+  outputHighlight: true,
   downloadDir: "",
 };
 

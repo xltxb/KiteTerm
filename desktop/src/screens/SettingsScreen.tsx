@@ -79,6 +79,13 @@ export function SettingsScreen() {
             <span className="grow w-semi fs-md t-strong">光标闪烁</span>
             <Switch on={settings.cursorBlink} onChange={(on) => setSettings({ cursorBlink: on })} />
           </div>}
+          <div className="settings-row">
+            <div className="grow lh-snug">
+              <div className="w-semi fs-md t-strong">输出高亮</div>
+              <div className="fs-sm t-faint">给没有颜色的提示符、标签、IP、数字上色,不影响程序自带的颜色</div>
+            </div>
+            <Switch on={settings.outputHighlight} onChange={(on) => setSettings({ outputHighlight: on })} />
+          </div>
         </div>
 
         <div className="card pad-band mb-16">

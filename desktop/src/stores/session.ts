@@ -20,6 +20,15 @@ import type { SessionInfo } from "@/types";
 const terminals = new Map<string, Terminal>();
 /** 每个会话的输出高亮层(见 lib/termHighlight.ts),随终端一起创建/销毁 */
 const highlighters = new Map<string, TermHighlighter>();
+/** 设置里的「输出高亮」开关;由 setHighlightEnabled 同步进来 */
+let highlightOn = true;
+
+/** 开关输出高亮:关掉时清除所有已叠的颜色,打开时按当前视口重画 */
+export function setHighlightEnabled(on: boolean): void {
+  if (on === highlightOn) return;
+  highlightOn = on;
+  for (const h of highlighters.values()) h.refresh();
+}
 /** 每个会话最后一次按键的时间,外部工具执行命令前据此判断用户是否在打字 (#82) */
 const lastKeyAt = new Map<string, number>();
 
@@ -201,7 +210,7 @@ function attach(
   });
   term.onResize(({ cols, rows }) => void ipc.resizeSession(info.id, cols, rows));
   terminals.set(info.id, term);
-  highlighters.set(info.id, attachHighlighter(term, () => true));
+  highlighters.set(info.id, attachHighlighter(term, () => highlightOn));
   set((s) => ({ sessions: [...s.sessions, info], activeId: info.id }));
   return info.id;
 }
