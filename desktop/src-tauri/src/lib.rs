@@ -100,6 +100,7 @@ pub fn run() {
                 });
             }
 
+            nodewarden::commands::init(app.handle(), db.clone(), vault.clone());
             app.manage(bridge);
             app.manage(AppState {
                 db,
@@ -229,6 +230,12 @@ pub fn run() {
             commands::cert_revoke,
             commands::cert_deploy,
             commands::cert_download_chain,
+            nodewarden::commands::nodewarden_status,
+            nodewarden::commands::nodewarden_login,
+            nodewarden::commands::nodewarden_unlock,
+            nodewarden::commands::nodewarden_lock,
+            nodewarden::commands::nodewarden_logout,
+            nodewarden::commands::nodewarden_list_items,
         ])
         .on_window_event(|window, event| {
             // 退出前确认:有活跃会话且设置开启时拦截关闭,交由前端确认后调 app_quit

@@ -1,6 +1,7 @@
 pub mod crypto;
 pub mod client;
 pub mod state;
+pub mod commands;
 
 pub use state::{handle, install, ConnectOrigin, Credential, ItemSummary, NodeWarden, Status, IDLE_LOCK};
 
@@ -427,5 +428,25 @@ mod tests {
         e.nw.credential_for("c1", ConnectOrigin::Interactive).await.unwrap();
         assert_eq!(e.api.refresh_calls.load(Ordering::SeqCst), 2);
         assert!(e.nw.status().await.configured);
+    }
+
+    #[tokio::test]
+    async fn pending_event_fires_on_change() {
+        let e = logged_in("pending_event").await;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev = events.clone();
+        // 与 setup 中接线一致:回调把计数转成 `nodewarden://pending` 的载荷
+        e.nw.set_on_pending(Box::new(move |n| ev.lock().unwrap().push(commands::pending_payload(n))));
+        e.nw.lock().await;
+        assert!(e.nw.credential_for("a", ConnectOrigin::Background).await.is_err());
+        assert_eq!(*events.lock().unwrap(), vec![serde_json::json!({ "count": 1 })]);
+        e.nw.unlock(MASTER).await.unwrap();
+        assert_eq!(events.lock().unwrap().last(), Some(&serde_json::json!({ "count": 0 })));
+        // 重新登录同样清零
+        e.nw.lock().await;
+        assert!(e.nw.credential_for("b", ConnectOrigin::Background).await.is_err());
+        e.nw.login("https://nw.example", EMAIL, MASTER, None).await.unwrap();
+        assert_eq!(events.lock().unwrap().last(), Some(&serde_json::json!({ "count": 0 })));
+        assert_eq!(events.lock().unwrap().len(), 4);
     }
 }
