@@ -20,6 +20,7 @@ mod local;
 #[path = "mobile/local.rs"]
 mod local;
 pub mod models;
+pub mod nodewarden;
 mod monitor;
 mod recorder;
 pub mod rewrap;
