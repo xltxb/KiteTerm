@@ -280,10 +280,10 @@ impl Api for HttpApi {
                 if let Some(b) = body {
                     if b.error.as_deref() == Some("invalid_grant") {
                         if b.two_factor_providers.is_some() || b.two_factor_providers2.is_some() {
-                            return Err(AppError("TWO_FACTOR_REQUIRED: 需要两步验证码".into()));
+                            return Err(AppError(super::errors::msg(super::errors::TWO_FACTOR_REQUIRED, "需要两步验证码")));
                         }
                         let detail = b.error_description.or(b.error_description_pascal).filter(|s| !s.is_empty()).unwrap_or_else(|| "凭据无效或已过期".into());
-                        return Err(AppError(format!("NODEWARDEN_INVALID_GRANT: {detail}")));
+                        return Err(AppError(super::errors::msg(super::errors::INVALID_GRANT, &detail)));
                     }
                     // 其他 400:带上服务端的错误码与说明，便于排查(不含请求内容)
                     if let Some(code) = b.error.filter(|s| !s.is_empty()) {
