@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { KeyRound } from "lucide-react";
 import { Button, TextInput } from "@/components/ui";
 import { ipc } from "@/ipc";
-import { nodewardenErrorKind } from "@/lib/nodewarden";
+import { nodewardenErrorKind, runDialogCallbacks } from "@/lib/nodewarden";
 import { useNodeWardenStore } from "@/stores/nodewarden";
 
 /** NodeWarden 解锁 / 登录弹框:unlock 只要主密码;login 要服务器、邮箱、主密码,需要时追加两步验证码 */
@@ -53,9 +53,9 @@ export function NodeWardenUnlockDialog() {
         await ipc.nodewardenUnlock(password);
       }
       await useNodeWardenStore.getState().refresh();
-      const onDone = dialog.onDone;
+      const done = dialog;
       closeDialog();
-      onDone?.();
+      runDialogCallbacks(done);
     } catch (err) {
       const msg = String(err);
       if (login && nodewardenErrorKind(msg) === "twoFactor" && !needTotp) {

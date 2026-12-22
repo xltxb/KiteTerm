@@ -69,8 +69,11 @@ export function HostsScreen() {
         setPwHost(h);
         setPwError(null);
       } else if (nodewardenErrorKind(msg) === "locked" || nodewardenErrorKind(msg) === "notConfigured") {
-        // 绑定了 NodeWarden 条目:解锁(未配置时自动走登录)成功后重试同一次连接
-        useNodeWardenStore.getState().openUnlock(() => void connect(h, password));
+        // 绑定了 NodeWarden 条目:解锁(未配置时直接走登录)成功后重试同一次连接。
+        // 对话框开着时行上不转圈(finally 也会清,这里先清以免等待期间闪烁)
+        setConnecting(null);
+        const login = nodewardenErrorKind(msg) === "notConfigured";
+        useNodeWardenStore.getState().openUnlock(() => void connect(h, password), { login });
       } else if (msg.includes("HOSTKEY_CHANGED")) {
         const detail = msg.replace(/^.*HOSTKEY_CHANGED:\s*/, "");
         if (await confirmAction(detail + "\n\n信任新指纹并重试连接?", "主机指纹已变更")) {

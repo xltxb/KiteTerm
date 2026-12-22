@@ -43,7 +43,8 @@ export function ForwardsScreen() {
         setPrompt({ host, retry: action });
       } else if (nodewardenErrorKind(msg) === "locked" || nodewardenErrorKind(msg) === "notConfigured") {
         // 经由主机绑定了 NodeWarden 条目:解锁 / 登录成功后重试
-        useNodeWardenStore.getState().openUnlock(() => void runWithPassword(hostId, action));
+        const login = nodewardenErrorKind(msg) === "notConfigured";
+        useNodeWardenStore.getState().openUnlock(() => void runWithPassword(hostId, action), { login });
       } else {
         void showError(msg, "启用转发失败");
       }
