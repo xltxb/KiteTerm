@@ -14,6 +14,8 @@ import { SpaceBadge, SpaceFilter } from "@/components/SpaceControls";
 import { useTeamsStore } from "@/stores/teams";
 import { filterBySpace, groupBySpace, PERSONAL } from "@/lib/spaces";
 import { confirmAction, showError } from "@/lib/dialog";
+import { nodewardenErrorKind } from "@/lib/nodewarden";
+import { useNodeWardenStore } from "@/stores/nodewarden";
 
 export function HostsScreen() {
   const { groups, hosts, deleteHost } = useDataStore();
@@ -66,6 +68,9 @@ export function HostsScreen() {
       if (msg.includes("PASSWORD_REQUIRED")) {
         setPwHost(h);
         setPwError(null);
+      } else if (nodewardenErrorKind(msg) === "locked" || nodewardenErrorKind(msg) === "notConfigured") {
+        // 绑定了 NodeWarden 条目:解锁(未配置时自动走登录)成功后重试同一次连接
+        useNodeWardenStore.getState().openUnlock(() => void connect(h, password));
       } else if (msg.includes("HOSTKEY_CHANGED")) {
         const detail = msg.replace(/^.*HOSTKEY_CHANGED:\s*/, "");
         if (await confirmAction(detail + "\n\n信任新指纹并重试连接?", "主机指纹已变更")) {
@@ -116,7 +121,7 @@ export function HostsScreen() {
                   <HostRow
                     key={h.id}
                     host={h}
-                    keyName={keyName(h.keyId)}
+                    keyName={h.vaultItemId ? "NodeWarden 条目" : keyName(h.keyId)}
                     connecting={connecting === h.id}
                     onConnect={() => void connect(h)}
                     onEdit={() => setEditHost(h)}

@@ -6,6 +6,8 @@ import { useDataStore } from "@/stores/data";
 import type { ForwardRule, ForwardType, Host } from "@/types";
 import { confirmAction, showError } from "@/lib/dialog";
 import { PasswordModal } from "@/screens/hosts/PasswordModal";
+import { nodewardenErrorKind } from "@/lib/nodewarden";
+import { useNodeWardenStore } from "@/stores/nodewarden";
 
 /** 经由主机未配置密钥、需要输入密码才能启用的那次操作 */
 interface PasswordPrompt {
@@ -39,6 +41,9 @@ export function ForwardsScreen() {
       if (msg.includes("PASSWORD_REQUIRED") && host) {
         setPwError(null);
         setPrompt({ host, retry: action });
+      } else if (nodewardenErrorKind(msg) === "locked" || nodewardenErrorKind(msg) === "notConfigured") {
+        // 经由主机绑定了 NodeWarden 条目:解锁 / 登录成功后重试
+        useNodeWardenStore.getState().openUnlock(() => void runWithPassword(hostId, action));
       } else {
         void showError(msg, "启用转发失败");
       }

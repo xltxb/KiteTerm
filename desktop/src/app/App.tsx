@@ -2,6 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import { BridgePairDialog } from "@/components/BridgePairDialog";
 import { BridgeScreenDialog } from "@/components/BridgeScreenDialog";
 import { BridgeApprovalDialog } from "@/components/BridgeApprovalDialog";
+import { NodeWardenUnlockDialog } from "@/components/NodeWardenUnlockDialog";
+import { NodeWardenLockedBanner } from "@/components/NodeWardenLockedBanner";
+import { useNodeWardenStore } from "@/stores/nodewarden";
 import { ipc } from "@/ipc";
 import { reconnectTargets, shouldMask } from "@/lib/lifecycle";
 import { Sidebar } from "./Sidebar";
@@ -53,6 +56,9 @@ export function App() {
     // 读完同步状态再自动拉一次:启动即把别的设备上的改动带过来
     void loadSync().then(() => useSyncStore.getState().autoSync());
     void loadFeatures();
+    // NodeWarden:订阅上锁/解锁/等待事件(wire 内含首次 refresh,重复调用无副作用)
+    useNodeWardenStore.getState().wire();
+    void useNodeWardenStore.getState().refresh();
 
     // 启动恢复会话(设置关闭时后端返回空列表)
     if (!restored.current) {
@@ -179,6 +185,7 @@ export function App() {
       {masked && <div className="privacy-mask" aria-hidden="true">KiteTerm</div>}
       {!compact && <Sidebar />}
       <main className="app-main">
+        <NodeWardenLockedBanner />
         {/* 终端界面始终挂载,避免切屏丢失 xterm DOM;其余界面按需渲染 */}
         <div className="screen-slot" data-visible={screen === "terminal" ? "true" : "false"}>
           <TerminalScreen />
@@ -200,6 +207,7 @@ export function App() {
       <BridgePairDialog />
       <BridgeScreenDialog />
       <BridgeApprovalDialog />
+      <NodeWardenUnlockDialog />
     </div>
   );
 }

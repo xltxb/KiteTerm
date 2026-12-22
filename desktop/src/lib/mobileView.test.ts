@@ -34,5 +34,8 @@ const mob = settingsSubset(true, true);
 eq(mob.behaviors, ["autoReconnect"], "手机只留自动重连");
 check(!mob.fontFamily && !mob.cursorBlink && !mob.transfer && !mob.bridge && !mob.shortcuts, "手机隐藏字体、光标、传输、外部工具、快捷键");
 
+check(desk.nodewarden === true, "桌面显示 NodeWarden");
+check(mob.nodewarden === true, "手机也显示 NodeWarden");
+
 if (failed) { console.error(`mobileView: ${failed} 项失败`); process.exit(1); }
 console.log("mobileView: 全部通过");

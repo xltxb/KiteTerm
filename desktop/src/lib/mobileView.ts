@@ -30,12 +30,14 @@ export interface SettingsSubset {
   transfer: boolean;
   bridge: boolean;
   shortcuts: boolean;
+  /** NodeWarden 凭据保险库:手机也要能登录/解锁 */
+  nodewarden: boolean;
 }
 
 /** 设置页显示哪些项:手机只留主题、字号、自动重连(设计文档「MVP 范围」) */
 export function settingsSubset(compact: boolean, aiOn: boolean): SettingsSubset {
   if (compact) {
-    return { fontFamily: false, cursorBlink: false, behaviors: ["autoReconnect"], transfer: false, bridge: false, shortcuts: false };
+    return { fontFamily: false, cursorBlink: false, behaviors: ["autoReconnect"], transfer: false, bridge: false, shortcuts: false, nodewarden: true };
   }
   return {
     fontFamily: true,
@@ -44,5 +46,6 @@ export function settingsSubset(compact: boolean, aiOn: boolean): SettingsSubset 
     transfer: true,
     bridge: true,
     shortcuts: true,
+    nodewarden: true,
   };
 }
