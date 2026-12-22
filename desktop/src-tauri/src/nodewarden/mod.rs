@@ -43,6 +43,11 @@ mod tests {
         refresh_fail: AtomicBool,
         refresh_calls: AtomicUsize,
         expires_in: u64,
+        /// 开启后每次 Refresh 轮换 refresh token,旧值作废
+        rotate: AtomicBool,
+        current_rt: Mutex<String>,
+        /// 设置后 Refresh 会挂起直到被 notify
+        hold: Mutex<Option<Arc<tokio::sync::Notify>>>,
     }
 
     impl FakeApi {
@@ -56,6 +61,9 @@ mod tests {
                 refresh_fail: AtomicBool::new(false),
                 refresh_calls: AtomicUsize::new(0),
                 expires_in,
+                rotate: AtomicBool::new(false),
+                current_rt: Mutex::new(RT.into()),
+                hold: Mutex::new(None),
             }
         }
         fn resp(&self) -> TokenResponse {
@@ -79,11 +87,26 @@ mod tests {
                         if password_hash != self.expected_hash {
                             return Err(AppError("NODEWARDEN_INVALID_GRANT: bad".into()));
                         }
+                        *self.current_rt.lock().unwrap() = RT.into();
                     }
                     TokenRequest::Refresh { refresh_token, .. } => {
-                        self.refresh_calls.fetch_add(1, Ordering::SeqCst);
-                        if self.refresh_fail.load(Ordering::SeqCst) || refresh_token != RT {
+                        let n = self.refresh_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        tokio::task::yield_now().await;
+                        let hold = self.hold.lock().unwrap().clone();
+                        if let Some(h) = hold {
+                            h.notified().await;
+                        }
+                        let cur = self.current_rt.lock().unwrap().clone();
+                        if self.refresh_fail.load(Ordering::SeqCst) || refresh_token != cur {
                             return Err(AppError("NODEWARDEN_INVALID_GRANT: expired".into()));
+                        }
+                        if self.rotate.load(Ordering::SeqCst) {
+                            let new = format!("RT-{n}");
+                            *self.current_rt.lock().unwrap() = new.clone();
+                            let mut r = self.resp();
+                            r.refresh_token = Some(new);
+                            r.expires_in = 3600;
+                            return Ok(r);
                         }
                     }
                 }
@@ -361,5 +384,48 @@ mod tests {
         assert_eq!(items[1].kind, "sshKey");
         assert_eq!(items[1].name, "prod-box");
         assert_eq!(e.nw.list_items("").await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn concurrent_refresh_only_one_grant() {
+        let e = env("concurrent_refresh", 30); // 登录令牌落在 60s margin 内
+        e.nw.login("https://nw.example", EMAIL, MASTER, None).await.unwrap();
+        e.api.ciphers.lock().unwrap().push(login_cipher("c1", "web", "root", Some("pw")));
+        e.api.rotate.store(true, Ordering::SeqCst); // 轮换:旧 refresh token 作废,续期令牌有效 1h
+        let (a, b) = tokio::join!(
+            e.nw.credential_for("c1", ConnectOrigin::Interactive),
+            e.nw.credential_for("c1", ConnectOrigin::Interactive),
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(e.api.refresh_calls.load(Ordering::SeqCst), 1);
+        assert!(e.nw.status().await.configured);
+    }
+
+    #[tokio::test]
+    async fn stale_refresh_does_not_clobber_new_session() {
+        let e = env("stale_refresh", 30);
+        e.nw.login("https://nw.example", EMAIL, MASTER, None).await.unwrap();
+        e.api.ciphers.lock().unwrap().push(login_cipher("c1", "web", "root", Some("pw")));
+        e.api.rotate.store(true, Ordering::SeqCst); // 旧流程的续期结果有效 1h
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *e.api.hold.lock().unwrap() = Some(gate.clone());
+        let api = e.api.clone();
+        let (a, _) = tokio::join!(e.nw.credential_for("c1", ConnectOrigin::Interactive), async {
+            while api.refresh_calls.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            // 续期挂起期间上锁并重新登录(新会话令牌仅 30s)
+            e.nw.lock().await;
+            e.nw.login("https://nw.example", EMAIL, MASTER, None).await.unwrap();
+            *api.hold.lock().unwrap() = None;
+            gate.notify_one();
+        });
+        a.unwrap();
+        assert_eq!(e.api.refresh_calls.load(Ordering::SeqCst), 1);
+        // 新会话未被旧续期的 1h 令牌覆盖:下次访问仍需续期
+        e.nw.credential_for("c1", ConnectOrigin::Interactive).await.unwrap();
+        assert_eq!(e.api.refresh_calls.load(Ordering::SeqCst), 2);
+        assert!(e.nw.status().await.configured);
     }
 }

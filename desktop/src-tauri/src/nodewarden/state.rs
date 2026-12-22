@@ -75,6 +75,8 @@ struct Session {
 
 struct Inner {
     session: Option<Session>,
+    /// 会话代数:每次装入/上锁 +1,续期写回前比对,防止旧续期覆盖新会话
+    gen: u64,
     last_used: Instant,
     pending: HashSet<String>,
 }
@@ -90,6 +92,8 @@ pub struct NodeWarden {
     clock: Clock,
     inner: Mutex<Inner>,
     on_pending: Mutex<Option<PendingCb>>,
+    /// 串行化 Refresh grant(refresh token 可能轮换,并发续期会互相作废)
+    refresh_gate: tokio::sync::Mutex<()>,
 }
 
 fn client_id() -> &'static str {
@@ -112,8 +116,9 @@ impl NodeWarden {
             vault,
             api_factory,
             clock,
-            inner: Mutex::new(Inner { session: None, last_used: now, pending: HashSet::new() }),
+            inner: Mutex::new(Inner { session: None, gen: 0, last_used: now, pending: HashSet::new() }),
             on_pending: Mutex::new(None),
+            refresh_gate: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -156,23 +161,36 @@ impl NodeWarden {
     }
 
     /// 用 refresh token 换新的 access token;失效时 logout 并返回 NOT_CONFIGURED。
+    /// 调用方须持有 `refresh_gate`。若失败期间 kv 中的 refresh token 已被换过,则用新值重试一次而不登出。
     async fn refresh_grant(&self, api: &dyn Api) -> Result<TokenResponse> {
-        let rt = self.load_refresh_token()?.ok_or_else(|| AppError(NOT_CONFIGURED_MSG.into()))?;
-        let res = api
-            .token(TokenRequest::Refresh { refresh_token: rt.to_string(), client_id: client_id().into() })
-            .await;
-        match res {
-            Ok(r) => {
-                if let Some(new_rt) = r.refresh_token.as_deref() {
-                    self.store_refresh_token(new_rt)?;
+        let mut rt = self.load_refresh_token()?.ok_or_else(|| AppError(NOT_CONFIGURED_MSG.into()))?;
+        let mut retried = false;
+        loop {
+            let res = api
+                .token(TokenRequest::Refresh { refresh_token: rt.to_string(), client_id: client_id().into() })
+                .await;
+            match res {
+                Ok(r) => {
+                    if let Some(new_rt) = r.refresh_token.as_deref() {
+                        self.store_refresh_token(new_rt)?;
+                    }
+                    return Ok(r);
                 }
-                Ok(r)
+                Err(e) if e.0.starts_with("NODEWARDEN_INVALID_GRANT") => {
+                    let current = self.load_refresh_token()?;
+                    match current {
+                        Some(cur) if !retried && cur.as_str() != rt.as_str() => {
+                            rt = cur;
+                            retried = true;
+                        }
+                        _ => {
+                            self.logout().await;
+                            return Err(AppError(EXPIRED_MSG.into()));
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) if e.0.starts_with("NODEWARDEN_INVALID_GRANT") => {
-                self.logout().await;
-                Err(AppError(EXPIRED_MSG.into()))
-            }
-            Err(e) => Err(e),
         }
     }
 
@@ -182,6 +200,7 @@ impl NodeWarden {
         let had_pending;
         {
             let mut g = self.inner.lock().unwrap();
+            g.gen += 1;
             g.session = Some(Session {
                 user_key: Arc::new(user_key),
                 access_token: Zeroizing::new(tok.access_token.clone()),
@@ -252,7 +271,10 @@ impl NodeWarden {
         }
         let email = self.kv(KV_EMAIL).ok_or_else(|| AppError(NOT_CONFIGURED_MSG.into()))?;
         let api = self.api()?;
-        let tok = self.refresh_grant(api.as_ref()).await?;
+        let tok = {
+            let _gate = self.refresh_gate.lock().await;
+            self.refresh_grant(api.as_ref()).await?
+        };
         let kdf = api.prelogin(&email).await?;
         let mk = crypto::master_key(password, &email, &kdf)?;
         let user_key = Self::decrypt_user_key(&tok.key, &mk)?;
@@ -262,7 +284,9 @@ impl NodeWarden {
 
     pub async fn lock(&self) {
         // Session 内均为 Zeroizing(SymKey 字段亦然),丢弃即清零
-        self.inner.lock().unwrap().session = None;
+        let mut g = self.inner.lock().unwrap();
+        g.session = None;
+        g.gen += 1;
     }
 
     pub async fn logout(&self) {
@@ -282,6 +306,7 @@ impl NodeWarden {
         let mut g = self.inner.lock().unwrap();
         if g.session.is_some() && now.saturating_duration_since(g.last_used) > IDLE_LOCK {
             g.session = None;
+            g.gen += 1;
             return true;
         }
         false
@@ -292,14 +317,21 @@ impl NodeWarden {
         self.inner.lock().unwrap().last_used = now;
     }
 
+    fn snapshot(&self) -> Option<(u64, Arc<SymKey>, Zeroizing<String>, Instant)> {
+        let g = self.inner.lock().unwrap();
+        g.session.as_ref().map(|s| (g.gen, s.user_key.clone(), s.access_token.clone(), s.expires_at))
+    }
+
     /// 取会话快照(必要时先刷新 access token)。未解锁返回 None。
     async fn session(&self) -> Result<Option<(Arc<dyn Api>, Arc<SymKey>, Zeroizing<String>)>> {
-        let snap = {
-            let g = self.inner.lock().unwrap();
-            g.session.as_ref().map(|s| (s.user_key.clone(), s.access_token.clone(), s.expires_at))
-        };
-        let Some((key, token, expires_at)) = snap else { return Ok(None) };
+        let Some((_, key, token, expires_at)) = self.snapshot() else { return Ok(None) };
         let api = self.api()?;
+        if expires_at.saturating_duration_since(self.now()) >= TOKEN_MARGIN {
+            return Ok(Some((api, key, token)));
+        }
+        let _gate = self.refresh_gate.lock().await;
+        // 拿到闸门后重新检查:可能别的任务已续期,或会话已被上锁/替换
+        let Some((gen, key, token, expires_at)) = self.snapshot() else { return Ok(None) };
         if expires_at.saturating_duration_since(self.now()) >= TOKEN_MARGIN {
             return Ok(Some((api, key, token)));
         }
@@ -308,6 +340,10 @@ impl NodeWarden {
         let token = Zeroizing::new(tok.access_token.clone());
         {
             let mut g = self.inner.lock().unwrap();
+            if g.gen != gen {
+                // 续期期间会话已被上锁或替换:丢弃本次结果,改用当前会话(若有)
+                return Ok(g.session.as_ref().map(|s| (api.clone(), s.user_key.clone(), s.access_token.clone())));
+            }
             match g.session.as_mut() {
                 Some(s) => {
                     s.access_token = token.clone();
