@@ -10,6 +10,7 @@ import { confirmAction, pickDirectory, pickFiles, showError } from "@/lib/dialog
 import { looksLikeError } from "@/lib/errorDetect";
 import { looksLikeNaturalLanguage, stripPrompt } from "@/lib/nlDetect";
 import { terminalTheme } from "@/theme/terminal";
+import { attachHighlighter, type TermHighlighter } from "@/lib/termHighlight";
 import type { SessionInfo } from "@/types";
 
 /**
@@ -17,6 +18,8 @@ import type { SessionInfo } from "@/types";
  * 会话存续期间保留实例,切标签仅重新挂载 DOM,输出缓冲不丢失。
  */
 const terminals = new Map<string, Terminal>();
+/** 每个会话的输出高亮层(见 lib/termHighlight.ts),随终端一起创建/销毁 */
+const highlighters = new Map<string, TermHighlighter>();
 /** 每个会话最后一次按键的时间,外部工具执行命令前据此判断用户是否在打字 (#82) */
 const lastKeyAt = new Map<string, number>();
 
@@ -39,6 +42,7 @@ export function retheme(): void {
   for (const term of terminals.values()) {
     term.options.theme = theme;
   }
+  for (const h of highlighters.values()) h.refresh();
 }
 
 /** 提取会话终端最近 maxLines 行输出(AI 助手上下文用) */
@@ -142,6 +146,8 @@ function attach(
     cursorBlink: true,
     scrollback: 10_000,
     theme: terminalTheme(),
+    // registerDecoration 在 xterm 5 仍属 proposed API,输出高亮(lib/termHighlight.ts)需要它
+    allowProposedApi: true,
   });
   // 输入镜像开启时按键要下发到多条会话,统一走这里;关闭时等价于只写本会话
   const dispatch = (data: string) => {
@@ -195,6 +201,7 @@ function attach(
   });
   term.onResize(({ cols, rows }) => void ipc.resizeSession(info.id, cols, rows));
   terminals.set(info.id, term);
+  highlighters.set(info.id, attachHighlighter(term, () => true));
   set((s) => ({ sessions: [...s.sessions, info], activeId: info.id }));
   return info.id;
 }
@@ -296,6 +303,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   close: async (id) => {
     await ipc.closeSession(id);
+    highlighters.get(id)?.dispose();
+    highlighters.delete(id);
     terminals.get(id)?.dispose();
     terminals.delete(id);
     lastKeyAt.delete(id);
