@@ -27,7 +27,7 @@ pub enum TokenRequest {
     },
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct TokenResponse {
     pub access_token: String,
     pub expires_in: u64,
@@ -37,7 +37,7 @@ pub struct TokenResponse {
     pub key: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct LoginDto {
     #[serde(default, alias = "Username")]
     pub username: Option<String>,
@@ -45,13 +45,13 @@ pub struct LoginDto {
     pub password: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct SshKeyDto {
     #[serde(rename = "privateKey", alias = "PrivateKey")]
     pub private_key: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct CipherDto {
     #[serde(alias = "Id")]
     pub id: String,
@@ -65,6 +65,36 @@ pub struct CipherDto {
     pub login: Option<LoginDto>,
     #[serde(default, rename = "sshKey", alias = "SshKey")]
     pub ssh_key: Option<SshKeyDto>,
+}
+
+// Debug 手写:不输出 token / 密文内容
+impl std::fmt::Debug for TokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenResponse")
+            .field("access_token", &"<redacted>")
+            .field("expires_in", &self.expires_in)
+            .field("refresh_token", &self.refresh_token.as_ref().map(|_| "<redacted>"))
+            .field("key", &"<redacted>")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for LoginDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LoginDto(<redacted>)")
+    }
+}
+
+impl std::fmt::Debug for SshKeyDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SshKeyDto(<redacted>)")
+    }
+}
+
+impl std::fmt::Debug for CipherDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CipherDto").field("id", &self.id).field("type", &self.r#type).finish_non_exhaustive()
+    }
 }
 
 /// 服务端 API 抽象(对象安全,便于上层 `Arc<dyn Api>` 与测试替身)。
@@ -159,6 +189,8 @@ impl HttpApi {
         }
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
+            // 不跟随重定向:避免把凭据请求转送到别的主机
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| AppError("初始化 HTTP 客户端失败".into()))?;
         Ok(Self { base, http })
@@ -171,6 +203,9 @@ impl HttpApi {
     }
 
     fn status_err(status: StatusCode) -> AppError {
+        if status.is_redirection() {
+            return AppError("NodeWarden 返回重定向,已拒绝".into());
+        }
         AppError(format!("NodeWarden 返回错误: HTTP {}", status.as_u16()))
     }
 }
@@ -189,14 +224,15 @@ impl Api for HttpApi {
                 return Err(Self::status_err(resp.status()));
             }
             let p: PreloginResp = resp.json().await.map_err(net_err)?;
-            Ok(match p.kdf {
-                1 => Kdf::Argon2id {
+            match p.kdf {
+                0 => Ok(Kdf::Pbkdf2 { iterations: p.iterations.unwrap_or(600_000) }),
+                1 => Ok(Kdf::Argon2id {
                     iterations: p.iterations.unwrap_or(3),
                     memory_mib: p.memory.unwrap_or(64),
                     parallelism: p.parallelism.unwrap_or(4),
-                },
-                _ => Kdf::Pbkdf2 { iterations: p.iterations.unwrap_or(600_000) },
-            })
+                }),
+                n => Err(AppError(format!("不支持的 KDF 类型 {n}"))),
+            }
         })
     }
 
@@ -419,6 +455,37 @@ mod tests {
         let (url, _h) = serve_once("200 OK", r#"{"Kdf":0,"KdfIterations":600000}"#).await;
         let k = HttpApi::new(&url).unwrap().prelogin("a@b.c").await.unwrap();
         assert_eq!(k, Kdf::Pbkdf2 { iterations: 600000 });
+    }
+
+    #[tokio::test]
+    async fn redirect_is_rejected() {
+        let (url, _h) = serve_once("307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/x", "").await;
+        let e = HttpApi::new(&url).unwrap().prelogin("a@b.c").await.unwrap_err();
+        assert_eq!(e.0, "NodeWarden 返回重定向,已拒绝");
+        let (url, _h) = serve_once("307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/x", "").await;
+        let e = HttpApi::new(&url).unwrap().token(pw_req(None)).await.unwrap_err();
+        assert_eq!(e.0, "NodeWarden 返回重定向,已拒绝");
+    }
+
+    #[tokio::test]
+    async fn prelogin_unknown_kdf_rejected() {
+        let (url, _h) = serve_once("200 OK", r#"{"kdf":7,"kdfIterations":3}"#).await;
+        let e = HttpApi::new(&url).unwrap().prelogin("a@b.c").await.unwrap_err();
+        assert_eq!(e.0, "不支持的 KDF 类型 7");
+    }
+
+    #[test]
+    fn debug_is_redacted() {
+        let t = TokenResponse { access_token: "AT-SECRET".into(), expires_in: 1, refresh_token: Some("RT-SECRET".into()), key: "KEY-SECRET".into() };
+        let c = CipherDto {
+            id: "id1".into(), r#type: 1, name: "NAME-CT".into(), key: Some("IK-CT".into()),
+            login: Some(LoginDto { username: Some("U-CT".into()), password: Some("P-CT".into()) }),
+            ssh_key: Some(SshKeyDto { private_key: "PK-CT".into() }),
+        };
+        let out = format!("{t:?} {c:?} {:?} {:?}", c.login, c.ssh_key);
+        for secret in ["AT-SECRET", "RT-SECRET", "KEY-SECRET", "NAME-CT", "IK-CT", "U-CT", "P-CT", "PK-CT"] {
+            assert!(!out.contains(secret), "{secret} 泄露: {out}");
+        }
     }
 
     #[test]
