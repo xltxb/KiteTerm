@@ -180,20 +180,9 @@ async fn handle_for_host(
     Ok(h)
 }
 
-/// 启动恢复失败后的处置
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum RestoreFailure {
-    /// NodeWarden 上锁 / 未登录:保持启用,登记为待解锁,解锁后重试
-    Defer,
-    /// 其他错误:置为停用
-    Disable,
-}
-
-pub(crate) fn restore_failure(err: &str) -> RestoreFailure {
-    match ssh::reconnect_failure(err) {
-        ssh::ReconnectFailure::VaultLocked => RestoreFailure::Defer,
-        ssh::ReconnectFailure::Retry => RestoreFailure::Disable,
-    }
+/// 启动恢复失败时是否保持启用、待解锁后重试:只有 NodeWarden 上锁才延后,其余(含未登录)置为停用
+pub(crate) fn restore_defers(err: &str) -> bool {
+    ssh::reconnect_failure(err) == ssh::ReconnectFailure::VaultLocked
 }
 
 async fn restore_rules<R: Runtime>(
@@ -219,15 +208,12 @@ async fn restore_rules<R: Runtime>(
         )
         .await
         {
-            match restore_failure(&e.0) {
-                RestoreFailure::Defer => {
-                    // 后台取凭据时已登记 pending,顶部横幅会提示;这里静默
-                    forwards.deferred.lock().unwrap().insert(rule.id.clone());
-                }
-                RestoreFailure::Disable => {
-                    eprintln!("[forward] 启动恢复规则 {} 失败: {e}", rule.id);
-                    let _ = db.set_forward_enabled(&rule.id, false);
-                }
+            if restore_defers(&e.0) {
+                // 后台取凭据时已登记 pending,顶部横幅会提示;这里静默
+                forwards.deferred.lock().unwrap().insert(rule.id.clone());
+            } else {
+                eprintln!("[forward] 启动恢复规则 {} 失败: {e}", rule.id);
+                let _ = db.set_forward_enabled(&rule.id, false);
             }
         }
     }
@@ -738,14 +724,14 @@ mod tests {
         assert_eq!(traffic_of(&db, &rule.id), (0, 512));
     }
 
-    /// 停用一条不在活跃表里的规则应安静返回,不 panic 也不动数据
-    #[tokio::test]
-    async fn locked_restore_keeps_enabled() {
-        assert_eq!(restore_failure("NODEWARDEN_LOCKED: NodeWarden 已上锁,请先解锁"), RestoreFailure::Defer);
-        assert_eq!(restore_failure("NODEWARDEN_NOT_CONFIGURED: 尚未登录 NodeWarden"), RestoreFailure::Defer);
-        assert_eq!(restore_failure("监听 127.0.0.1:8080 失败: in use"), RestoreFailure::Disable);
+    #[test]
+    fn locked_restore_keeps_enabled() {
+        assert!(restore_defers("NODEWARDEN_LOCKED: NodeWarden 已上锁,请先解锁"));
+        assert!(!restore_defers("NODEWARDEN_NOT_CONFIGURED: 尚未登录 NodeWarden"));
+        assert!(!restore_defers("监听 127.0.0.1:8080 失败: in use"));
     }
 
+    /// 停用一条不在活跃表里的规则应安静返回,不 panic 也不动数据
     #[tokio::test]
     async fn stop_on_unknown_rule_is_noop() {
         let db = scratch_db("unknown");

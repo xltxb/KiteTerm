@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 
 use super::client::{Api, CipherDto, TokenRequest, TokenResponse};
 use super::crypto::{self, SymKey};
+use super::errors;
 use crate::db::Db;
 use crate::error::{AppError, Result};
 use crate::vault::Vault;
@@ -24,9 +25,15 @@ const KV_URL: &str = "nodewarden.server_url";
 const KV_EMAIL: &str = "nodewarden.email";
 const KV_DEVICE: &str = "nodewarden.device_id";
 
-const LOCKED_MSG: &str = "NODEWARDEN_LOCKED: NodeWarden 已上锁,请先解锁";
-const NOT_CONFIGURED_MSG: &str = "NODEWARDEN_NOT_CONFIGURED: 尚未登录 NodeWarden";
-const EXPIRED_MSG: &str = "NODEWARDEN_NOT_CONFIGURED: 登录已失效,请重新登录";
+fn locked_err() -> AppError {
+    AppError(errors::msg(errors::LOCKED, "NodeWarden 已上锁,请先解锁"))
+}
+pub(crate) fn not_configured_err() -> AppError {
+    AppError(errors::msg(errors::NOT_CONFIGURED, "尚未登录 NodeWarden"))
+}
+fn expired_err() -> AppError {
+    AppError(errors::msg(errors::NOT_CONFIGURED, "登录已失效,请重新登录"))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectOrigin {
@@ -108,7 +115,7 @@ fn client_id() -> &'static str {
 }
 
 fn is_mac_err(e: &AppError) -> bool {
-    e.0.contains("NODEWARDEN_MAC")
+    e.0.contains(errors::MAC)
 }
 
 impl NodeWarden {
@@ -168,7 +175,7 @@ impl NodeWarden {
     }
 
     fn api(&self) -> Result<Arc<dyn Api>> {
-        let url = self.kv(KV_URL).ok_or_else(|| AppError(NOT_CONFIGURED_MSG.into()))?;
+        let url = self.kv(KV_URL).ok_or_else(|| not_configured_err())?;
         (self.api_factory)(&url)
     }
 
@@ -189,7 +196,7 @@ impl NodeWarden {
     /// 用 refresh token 换新的 access token;失效时 logout 并返回 NOT_CONFIGURED。
     /// 调用方须持有 `refresh_gate`。若失败期间 kv 中的 refresh token 已被换过,则用新值重试一次而不登出。
     async fn refresh_grant(&self, api: &dyn Api) -> Result<TokenResponse> {
-        let mut rt = self.load_refresh_token()?.ok_or_else(|| AppError(NOT_CONFIGURED_MSG.into()))?;
+        let mut rt = self.load_refresh_token()?.ok_or_else(|| not_configured_err())?;
         let mut retried = false;
         loop {
             let res = api
@@ -202,7 +209,7 @@ impl NodeWarden {
                     }
                     return Ok(r);
                 }
-                Err(e) if e.0.starts_with("NODEWARDEN_INVALID_GRANT") => {
+                Err(e) if errors::classify(&e.0) == Some(errors::ErrorKind::InvalidGrant) => {
                     let current = self.load_refresh_token()?;
                     match current {
                         Some(cur) if !retried && cur.as_str() != rt.as_str() => {
@@ -212,7 +219,7 @@ impl NodeWarden {
                         _ => {
                             self.logout().await;
                             self.notify_logout();
-                            return Err(AppError(EXPIRED_MSG.into()));
+                            return Err(expired_err());
                         }
                     }
                 }
@@ -294,9 +301,9 @@ impl NodeWarden {
 
     pub async fn unlock(&self, password: &str) -> Result<Status> {
         if self.kv(KV_REFRESH).is_none() {
-            return Err(AppError(NOT_CONFIGURED_MSG.into()));
+            return Err(not_configured_err());
         }
-        let email = self.kv(KV_EMAIL).ok_or_else(|| AppError(NOT_CONFIGURED_MSG.into()))?;
+        let email = self.kv(KV_EMAIL).ok_or_else(|| not_configured_err())?;
         let api = self.api()?;
         let tok = {
             let _gate = self.refresh_gate.lock().await;
@@ -403,7 +410,7 @@ impl NodeWarden {
 
     pub async fn list_items(&self, query: &str) -> Result<Vec<ItemSummary>> {
         self.check_idle();
-        let (api, user_key, token) = self.session().await?.ok_or_else(|| AppError(LOCKED_MSG.into()))?;
+        let (api, user_key, token) = self.session().await?.ok_or_else(|| locked_err())?;
         let ciphers = api.ciphers(&token).await?;
         let q = query.trim().to_lowercase();
         let mut out = Vec::new();
@@ -445,7 +452,7 @@ impl NodeWarden {
                     self.notify_pending(n);
                 }
             }
-            return Err(AppError(LOCKED_MSG.into()));
+            return Err(locked_err());
         };
         let c = api.cipher(&token, item_id).await?;
         let ik = Self::item_key(&c, &user_key)?;

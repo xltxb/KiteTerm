@@ -132,8 +132,11 @@ struct SyncResp {
 struct ErrBody {
     #[serde(default)]
     error: Option<String>,
-    #[serde(default, alias = "ErrorDescription")]
+    // NodeWarden 同时返回 error_description 与 ErrorDescription,用 alias 会报重复字段
+    #[serde(default)]
     error_description: Option<String>,
+    #[serde(default, rename = "ErrorDescription")]
+    error_description_pascal: Option<String>,
     #[serde(default, rename = "TwoFactorProviders")]
     two_factor_providers: Option<serde_json::Value>,
     #[serde(default, rename = "TwoFactorProviders2")]
@@ -277,10 +280,15 @@ impl Api for HttpApi {
                 if let Some(b) = body {
                     if b.error.as_deref() == Some("invalid_grant") {
                         if b.two_factor_providers.is_some() || b.two_factor_providers2.is_some() {
-                            return Err(AppError("TWO_FACTOR_REQUIRED: 需要两步验证码".into()));
+                            return Err(AppError(super::errors::msg(super::errors::TWO_FACTOR_REQUIRED, "需要两步验证码")));
                         }
-                        let detail = b.error_description.filter(|s| !s.is_empty()).unwrap_or_else(|| "凭据无效或已过期".into());
-                        return Err(AppError(format!("NODEWARDEN_INVALID_GRANT: {detail}")));
+                        let detail = b.error_description.or(b.error_description_pascal).filter(|s| !s.is_empty()).unwrap_or_else(|| "凭据无效或已过期".into());
+                        return Err(AppError(super::errors::msg(super::errors::INVALID_GRANT, &detail)));
+                    }
+                    // 其他 400:带上服务端的错误码与说明，便于排查(不含请求内容)
+                    if let Some(code) = b.error.filter(|s| !s.is_empty()) {
+                        let desc = b.error_description.or(b.error_description_pascal).unwrap_or_default();
+                        return Err(AppError(format!("NodeWarden 返回错误: HTTP 400 ({code}: {desc})")));
                     }
                 }
             }
@@ -406,6 +414,25 @@ mod tests {
         let (url, _h) = serve_once("400 Bad Request", r#"{"error":"invalid_grant","TwoFactorProviders":["0"]}"#).await;
         let e = HttpApi::new(&url).unwrap().token(pw_req(None)).await.unwrap_err();
         assert!(e.0.starts_with("TWO_FACTOR_REQUIRED:"), "{}", e.0);
+    }
+
+    #[tokio::test]
+    async fn two_factor_with_duplicate_casing_fields() {
+        // NodeWarden 真实响应:同一字段的 snake/Pascal 两种写法同时出现
+        let body = r#"{"error":"invalid_grant","error_description":"Two factor required.","Error":"invalid_grant","ErrorDescription":"Two factor required.","ErrorMessage":"Two factor required.","TwoFactorProviders":["0"],"TwoFactorProviders2":{"0":null},"SsoEmail2faSessionToken":null,"ErrorModel":{"Message":"Two factor required.","Object":"error"}}"#;
+        let (url, _h) = serve_once("400 Bad Request", body).await;
+        let api = HttpApi::new(&url).unwrap();
+        let e = api.token(pw_req(None)).await.err().unwrap();
+        assert!(e.0.starts_with("TWO_FACTOR_REQUIRED:"), "{}", e.0);
+    }
+
+    #[tokio::test]
+    async fn invalid_grant_with_duplicate_casing_fields() {
+        let body = r#"{"error":"invalid_grant","error_description":"Username or password is incorrect. Try again","ErrorModel":{"Message":"x","Object":"error"}}"#;
+        let (url, _h) = serve_once("400 Bad Request", body).await;
+        let api = HttpApi::new(&url).unwrap();
+        let e = api.token(pw_req(None)).await.err().unwrap();
+        assert!(e.0.starts_with("NODEWARDEN_INVALID_GRANT:"), "{}", e.0);
     }
 
     #[tokio::test]

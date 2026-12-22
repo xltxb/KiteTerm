@@ -465,6 +465,10 @@ fn apply_wire_raw(db: &Db, vault: &Vault, wire: &WireOp, space: &str) -> Result<
             let mut host: Host = serde_json::from_value(payload["host"].clone())?;
             let group_name = payload["groupName"].as_str().unwrap_or_default();
             host.group_id = db.group_by_name_or_create_in(space, group_name)?;
+            // NodeWarden 绑定仅限个人空间(同 save_host):团队流来的条目一律剥掉
+            if space != crate::db::PERSONAL {
+                host.vault_item_id = None;
+            }
             db.upsert_host_raw(&host)?;
         }
         "snippet" => {
@@ -1494,6 +1498,28 @@ mod store_tests {
         let v = Vault::with_device_key(&[dev_key; 32], &db.data_dir);
         db.kv_set(KV_MK, &b64().encode(v.encrypt(&MK).unwrap())).unwrap();
         (db, v)
+    }
+
+    #[test]
+    fn team_apply_strips_vault_item() {
+        let (db, v) = device("nw-team-apply", 7);
+        let host = crate::models::Host {
+            id: "h-team".into(), name: "web".into(), addr: "10.0.0.1".into(), port: 22, user: "root".into(),
+            group_id: String::new(), tags: vec![], key_id: None, vault_item_id: Some("item-1".into()),
+            last_connected_at: None, latency_ms: None, space: crate::db::PERSONAL.into(),
+        };
+        let wire = WireOp {
+            entity: "host".into(), entity_id: host.id.clone(), op: "put".into(),
+            payload: Some(serde_json::json!({ "host": host, "groupName": "g" })),
+            lamport: 1, device_id: "other".into(), created_at: String::new(),
+        };
+        apply_wire_in(&db, &v, &wire, "team:t1").unwrap();
+        let got = db.get_host("h-team").unwrap();
+        assert_eq!(got.space, "team:t1");
+        assert_eq!(got.vault_item_id, None);
+        // 个人空间照常保留
+        apply_wire_in(&db, &v, &WireOp { entity_id: "h-me".into(), payload: Some(serde_json::json!({ "host": crate::models::Host { id: "h-me".into(), ..host }, "groupName": "g" })), ..wire }, crate::db::PERSONAL).unwrap();
+        assert_eq!(db.get_host("h-me").unwrap().vault_item_id.as_deref(), Some("item-1"));
     }
 
     fn snip(db: &Db, name: &str, cmd: &str) -> String {

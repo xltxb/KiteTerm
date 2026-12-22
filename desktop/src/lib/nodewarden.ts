@@ -1,4 +1,5 @@
 // NodeWarden 后端错误串分类:后端以固定前缀标记错误,前端据此决定弹解锁/登录/二步验证
+// 前缀的唯一来源:src-tauri/src/nodewarden/errors.rs;前端只在此处识别,勿在别处另写匹配
 export type NodeWardenErrorKind = "locked" | "notConfigured" | "twoFactor";
 
 export function nodewardenErrorKind(msg: string): NodeWardenErrorKind | null {

@@ -2,6 +2,7 @@ pub mod crypto;
 pub mod client;
 pub mod state;
 pub mod commands;
+pub mod errors;
 
 pub use state::{handle, install, ConnectOrigin, Credential, ItemSummary, NodeWarden, Status, IDLE_LOCK};
 

@@ -199,17 +199,20 @@ pub(crate) async fn backoff_wait(delay: Duration, ctl_rx: &mut mpsc::UnboundedRe
 /// 后台重连失败的处置
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ReconnectFailure {
-    /// NodeWarden 上锁 / 未登录:不消耗重试次数,静候解锁
+    /// NodeWarden 上锁:不消耗重试次数,静候解锁
     VaultLocked,
+    /// NodeWarden 未登录:等不来解锁,直接停止重连
+    NotConfigured,
     /// 其他错误:按退避计划重试
     Retry,
 }
 
 pub(crate) fn reconnect_failure(err: &str) -> ReconnectFailure {
-    if err.starts_with("NODEWARDEN_LOCKED:") || err.starts_with("NODEWARDEN_NOT_CONFIGURED:") {
-        ReconnectFailure::VaultLocked
-    } else {
-        ReconnectFailure::Retry
+    use crate::nodewarden::errors::{classify, ErrorKind};
+    match classify(err) {
+        Some(ErrorKind::Locked) => ReconnectFailure::VaultLocked,
+        Some(ErrorKind::NotConfigured) => ReconnectFailure::NotConfigured,
+        _ => ReconnectFailure::Retry,
     }
 }
 
@@ -335,7 +338,7 @@ async fn fetch_vault_credential(
     nw: Option<Arc<NodeWarden>>,
 ) -> Result<Option<Credential>> {
     let Some(item_id) = host.vault_item_id.as_deref() else { return Ok(None) };
-    let nw = nw.ok_or_else(|| AppError("NODEWARDEN_NOT_CONFIGURED: 尚未登录 NodeWarden".into()))?;
+    let nw = nw.ok_or_else(crate::nodewarden::state::not_configured_err)?;
     nw.credential_for(item_id, origin).await.map(Some)
 }
 
@@ -830,6 +833,10 @@ async fn run_session(
                     }
                     skip_wait = true;
                     continue;
+                }
+                Err(e) if reconnect_failure(&e.0) == ReconnectFailure::NotConfigured => {
+                    emit_line(&app, &id, "重连失败: 未登录 NodeWarden,请在设置中登录");
+                    break;
                 }
                 Err(e) => emit_line(&app, &id, &format!("重连失败: {e}")),
             }
@@ -1720,7 +1727,8 @@ mod tests {
     #[test]
     fn reconnect_failure_locked_waits_without_consuming_attempt() {
         assert_eq!(reconnect_failure("NODEWARDEN_LOCKED: NodeWarden 已上锁,请先解锁"), ReconnectFailure::VaultLocked);
-        assert_eq!(reconnect_failure("NODEWARDEN_NOT_CONFIGURED: 尚未登录 NodeWarden"), ReconnectFailure::VaultLocked);
+        assert_eq!(reconnect_failure("NODEWARDEN_NOT_CONFIGURED: 尚未登录 NodeWarden"), ReconnectFailure::NotConfigured);
+        assert_eq!(reconnect_failure("NODEWARDEN_NOT_CONFIGURED: 登录已失效,请重新登录"), ReconnectFailure::NotConfigured);
         assert_eq!(reconnect_failure("连接 1.2.3.4:22 失败: refused"), ReconnectFailure::Retry);
     }
 

@@ -104,7 +104,7 @@ pub fn decrypt(enc: &str, key: &SymKey) -> Result<Zeroizing<Vec<u8>>> {
     hm.update(&iv);
     hm.update(&ct);
     hm.verify_slice(&mac)
-        .map_err(|_| AppError::from("NODEWARDEN_MAC: 消息认证码校验失败,密钥错误或数据被篡改"))?;
+        .map_err(|_| AppError(super::errors::msg(super::errors::MAC, "消息认证码校验失败,密钥错误或数据被篡改")))?;
 
     let mut buf = Zeroizing::new(ct);
     let n = cbc::Decryptor::<Aes256>::new(key.enc.as_slice().into(), iv.as_slice().into())
