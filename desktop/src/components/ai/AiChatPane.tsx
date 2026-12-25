@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { ArrowUp, Loader2, Settings2 } from "lucide-react";
 import { ProviderPanel } from "@/components/ai/ProviderPanel";
 import { Reply } from "@/components/ai/Reply";
+import { RunCard } from "@/components/ai/RunCard";
 import { useAiFeature } from "@/stores/features";
 import { getTerminalContext, useSessionStore } from "@/stores/session";
 import { useAiStore } from "@/stores/ai";
@@ -77,7 +78,9 @@ export function AiChatPane() {
           </div>
         )}
         {messages.map((m, i) =>
-          m.role === "user" ? (
+          m.role === "run" ? (
+            <RunCard key={m.run.id} run={m.run} />
+          ) : m.role === "user" ? (
             <div key={i} className="bubble-user">{m.text}</div>
           ) : (
             <Reply key={i} text={m.text} />
@@ -107,7 +110,7 @@ export function AiChatPane() {
         </div>
       </div>
       <div className="fs-2xs t-faint chat-foot">
-        AI 可读取当前会话输出;命令执行前需你确认(点「在终端运行」)。
+        命令执行前需你确认(点「在终端运行」);运行结果会自动交给 AI 分析。
       </div>
     </div>
   );

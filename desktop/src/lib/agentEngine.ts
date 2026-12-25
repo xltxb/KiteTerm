@@ -95,7 +95,7 @@ const FEED_LIMIT_EARLIER = 1024;
 
 export const DISABLED_REASON = "管理员已关闭 AI 分步执行";
 
-function clip(out: string, limit: number): string {
+export function clip(out: string, limit: number): string {
   if (out.length <= limit) return out;
   const half = limit / 2;
   const cut = out.length - limit;

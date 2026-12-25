@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { Button } from "@/components/ui";
+import { useAiStore } from "@/stores/ai";
 import { useSessionStore } from "@/stores/session";
 
-/** AI 回复按 ``` 切段渲染,代码块附带 运行/复制 */
+/** AI 回复按 ``` 切段渲染,代码块附带 运行/复制。运行会收集结果并自动交给 AI 分析 */
 export function Reply({ text }: { text: string }) {
-  const runCommand = useSessionStore((s) => s.runCommand);
+  const runAndAnalyze = useAiStore((s) => s.runAndAnalyze);
   const activeId = useSessionStore((s) => s.activeId);
   const [copied, setCopied] = useState<number | null>(null);
   const parts = text.split(/```[a-zA-Z]*\n?/);
@@ -25,7 +26,7 @@ export function Reply({ text }: { text: string }) {
                   size="sm"
                   disabled={!activeId}
                   className="slim"
-                  onClick={() => void runCommand(trimmed.trim())}
+                  onClick={() => activeId && void runAndAnalyze(activeId, trimmed.trim())}
                 >
                   在终端运行
                 </Button>

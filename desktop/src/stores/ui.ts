@@ -23,6 +23,8 @@ interface UiState {
   applyWidth: (width: number) => void;
   setRightTab: (tab: RightTab) => void;
   setAiMode: (mode: "chat" | "agent") => void;
+  /** 打开右栏并切到 AI 对话(命令栏「直接运行」后结果在这里分析) */
+  openAiChat: () => void;
   setSettings: (patch: Partial<AppSettings>) => void;
   loadSettings: () => Promise<void>;
 }
@@ -56,6 +58,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   },
   setRightTab: (tab) => set({ rightTab: tab }),
   setAiMode: (mode) => set({ aiMode: mode }),
+  openAiChat: () => set({ rightTab: "ai", rightPanelOpen: true, aiMode: "chat" }),
   setSettings: (patch) => {
     const settings = { ...get().settings, ...patch };
     set({ settings });
