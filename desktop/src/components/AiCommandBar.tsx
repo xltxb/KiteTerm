@@ -1,4 +1,5 @@
 // 终端 AI 协助:自然语言 → 命令。生成后必须由用户确认才注入终端,且不自动执行。
+// 「直接运行」会收集执行结果,交给对话面板里的 AI 分析。
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, CornerDownLeft, Loader2, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui";
@@ -6,6 +7,7 @@ import { commandTarget } from "@/lib/commandTarget";
 import { isRisky } from "@/lib/riskyCommand";
 import { useAiStore } from "@/stores/ai";
 import { getTerminalContext, useSessionStore } from "@/stores/session";
+import { useUiStore } from "@/stores/ui";
 
 export function AiCommandBar({
   onClose,
@@ -20,7 +22,7 @@ export function AiCommandBar({
   const [request, setRequest] = useState(initialRequest ?? "");
   const [command, setCommand] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const { toCommand, busy, activeProvider } = useAiStore();
+  const { toCommand, busy, activeProvider, runAndAnalyze } = useAiStore();
   // 打开时绑定会话:命令按它的输出生成,也只写进它。用户中途切标签页不能改变目标 (#31)
   const [boundId] = useState(() => replaceLineInSession ?? useSessionStore.getState().activeId);
   const liveIds = useSessionStore((s) => s.sessions.map((x) => x.id).join("\n"));
@@ -67,9 +69,15 @@ export function AiCommandBar({
     if (!command || !target) return;
     // 来自终端白话:先把那行白话清掉,再写入真正的命令
     if (replaceLineInSession) await clearInputLine(target);
-    // execute=false 时只填入不回车,交由用户自己确认后执行
-    await runCommand(execute ? command : `${command}{{cursor}}`, target);
     onClose();
+    if (!execute) {
+      // 只填入不回车,交由用户自己改完再执行 —— 最终跑的是什么无从得知,不收集结果
+      await runCommand(`${command}{{cursor}}`, target);
+      return;
+    }
+    // 直接运行:收集结果并在 AI 面板里分析,把面板切出来让用户看得到
+    useUiStore.getState().openAiChat();
+    await runAndAnalyze(target, command);
   };
 
   return (
